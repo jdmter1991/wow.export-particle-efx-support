@@ -1013,6 +1013,7 @@ class JATWorldBuilder {
 		const col = await this.write_collision();
 		await this.write_entities(col);
 		await this.write_sky();
+		try { await this.write_sky_model(); } catch (e) { this.issue('live sky model not written (' + e.message + ')'); }
 		await this.write_twlight();
 		await this.write_weather();
 		await this.write('scripts/' + this.name + '.arena', '{\nmap "' + this.name + '"\nlongname "' + this.title.replace(/"/g, '') + '"\ntype "ffa duel team"\n}\n');
@@ -1796,6 +1797,8 @@ class JATWorldBuilder {
 			// sky top, sky fog (the horizon), close river, close ocean (r g b each)
 			// the sky box at times of day (sky_<time>_<face>, write_sky), cross-faded by the renderer
 			...(this.sky_slices ?? []).sort((a, b) => a.time - b.time).map(sl => 'skyslice ' + sl.time + ' ' + sl.prefix),
+			// the live WoW sky (write_sky_model; the engine's r_tworldWoWSky)
+			...(this.sky_model_path ? ['skymodel ' + this.sky_model_path] : []),
 			...(this.day ?? []).map(d => 'day ' + d.time + ' ' + f([...d.sun.map(v => v / (Math.hypot(...d.sun) || 1)), ...d.direct, ...d.ambient, ...d.horizon, ...d.ground, ...d.sky[0], ...d.sky[5], ...d.river, ...d.ocean])),
 			''
 		].join('\n'));
@@ -2021,6 +2024,387 @@ class JATWorldBuilder {
 			await png.write(path.join(this.game, rel));
 			this.files.push(rel);
 		}
+	}
+
+	/**
+	 * maps/<name>.twsky: the map's LightSkybox M2 for NicJK's live WoW sky (r_tworldWoWSky 1), drawn by the engine as
+	 * WoW draws it: the sky dome with WoW's six sky colours, then the model around the camera, animated (skinned on the
+	 * CPU), with its colours, texture weights and texture transforms over the time of day. Binary, little-endian:
+	 *
+	 *   header      'TWSK', int32 version (1), int32 LightSkybox flags, float radius (game units, bind pose),
+	 *               int32 vertexes, indexes, textures, batches, bones, timelines, tracks, sky frames
+	 *   textures    { char path[64] (no extension), int32 flags (1 = clamp) } per texture
+	 *   timelines   { int32 mode (0 = WoW's day: the frames spread evenly over 0..2880 half-minutes; 1 = real time,
+	 *               looping), float duration (ms, mode 1), int32 frames } per timeline
+	 *   tracks      { int32 timeline (-1 = constant: one frame), int32 components, int32 frames,
+	 *               float values[frames * components] } per track; interpolated linearly, wrapping around
+	 *   bones       { int32 parent (-1 = none), int32 track (the bone's local matrix: 12 floats, rows of a 3x4,
+	 *               -1 = identity) } per bone; a bone's matrix is its parent's times its local one
+	 *   batches     { int32 first index, index count, blend (M2: 0 opaque, 1 alpha key, 2 alpha, 3 no-alpha add,
+	 *               4 add, 5 mod, 6 mod2x, 7 blend add), combine (0 texture 1, 1 texture 1 * texture 2, 2 the same * 2,
+	 *               3 texture 1 + texture 2), material flags (1 unlit, 4 two-sided, 8 no depth test, 16 no depth
+	 *               write), texture coordinates of each texture (0 UV1, 1 UV2, 2 sphere map) x2, edge fade (0/1),
+	 *               texture x2 (-1 = none), texture transform track x2 (6 floats: u' = a u + b v + c,
+	 *               v' = d u + e v + f; -1 = none), colour track (rgb), alpha track, texture weight track (-1 = 1),
+	 *               WoW pixel shader name hash (unused) } = 16 int32 per batch, in drawing order
+	 *   vertexes    { float position[3] (game units), normal[3], uv1[2], uv2[2], uint8 bones[4], weights[4] } (48 bytes)
+	 *   indexes     uint16 per index
+	 *   sky         sky frames x six colours (rgb, top to the horizon's fog) over WoW's day, as the timeline mode 0
+	 *
+	 * Game axes: the M2's own (x, y, z up) = the game's; positions times 36 (yards to game units). Bone matrices are
+	 * worked out as the map viewer's skybox renderer does (pivot, translation, rotation, scale), in game axes.
+	 */
+	async write_sky_model() {
+		const info = this.fog?.skybox_info;
+		if (!info || !(info.file_data_id > 0))
+			return false;
+		const core = require('../../core');
+		const M2Loader = require('../loaders/M2Loader');
+		const BLPFile = require('../../casc/blp');
+		const ShaderMapper = require('../ShaderMapper');
+		const casc = core.view.casc;
+		const m2 = new M2Loader(await casc.getFile(info.file_data_id));
+		await m2.load();
+		const skin = m2.skins?.[0];
+		if (!skin || !m2.vertices?.length) {
+			this.issue('skybox model ' + info.file_data_id + ' has no geometry: no live sky');
+			return false;
+		}
+		if (!skin.isLoaded)
+			await skin.load();
+		const S = UNITS_PER_YARD;
+		const flags = info.flags | 0;
+		// the animation the map viewer plays (Stand, else 147), its aliases followed
+		let ai = -1;
+		if (m2.animations?.length) {
+			ai = m2.animations.findIndex(a => a.id === 0);
+			if (ai < 0)
+				ai = m2.animations.findIndex(a => a.id === 147);
+			if (ai >= 0) {
+				await m2.loadAnimsForIndex(ai);
+				for (let guard = 0; m2.animations[ai] && (m2.animations[ai].flags & 0x40) && guard < 16; guard++) {
+					ai = m2.animations[ai].aliasNext;
+					await m2.loadAnimsForIndex(ai);
+				}
+			}
+		}
+		const duration = ai >= 0 ? (m2.animations[ai]?.duration ?? 0) : 0;
+		const loops = m2.globalLoops ?? [];
+
+		// timelines: the animation (WoW's day when the skybox follows the time of day, else real time), then each
+		// global sequence (real time); frames: every 10 half-minutes of the day, or every 50 ms of a loop (at most 512)
+		const timelines = [];
+		const tl_main = duration > 0 ? timelines.push((flags & 1) ? { mode: 0, dur: duration, frames: 288 } : { mode: 1, dur: duration, frames: Math.min(512, Math.max(2, Math.ceil(duration / 50))) }) - 1 : -1;
+		const tl_global = loops.map(d => d > 0 ? timelines.push({ mode: 1, dur: d, frames: Math.min(512, Math.max(2, Math.ceil(d / 50))) }) - 1 : -1);
+		// the timeline of a track and the time (ms of its own clock) of frame k of that timeline
+		const timeline_of = (blk) => {
+			if (!blk?.timestamps?.length)
+				return -1;
+			const a = blk.timestamps.length <= ai || ai < 0 ? 0 : ai;
+			if (!blk.timestamps[a] || blk.timestamps[a].length < 2)
+				return -1;
+			const gs = blk.globalSeq;
+			if (gs !== undefined && gs < loops.length)
+				return tl_global[gs];
+			return tl_main;
+		};
+		const frame_time = (tl, k) => tl < 0 ? 0 : (timelines[tl].mode === 0 ? k / timelines[tl].frames * timelines[tl].dur : k / timelines[tl].frames * timelines[tl].dur);
+		// a track's value at a time (M2RendererGL's _animate_track: keys of the animation, else the first set)
+		const lerp = (a, b, t) => a + (b - a) * t;
+		const lerpv = (a, b, t) => a.map((v, i) => lerp(v, b[i], t));
+		const slerp = (a, b, t) => {
+			let [bx, by, bz, bw] = b;
+			let cos = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw;
+			if (cos < 0) { cos = -cos; bx = -bx; by = -by; bz = -bz; bw = -bw; }
+			let s0 = 1 - t, s1 = t;
+			if (1 - cos > 1e-6) {
+				const om = Math.acos(cos), so = Math.sin(om);
+				s0 = Math.sin((1 - t) * om) / so;
+				s1 = Math.sin(t * om) / so;
+			}
+			return [s0 * a[0] + s1 * bx, s0 * a[1] + s1 * by, s0 * a[2] + s1 * bz, s0 * a[3] + s1 * bw];
+		};
+		const track_at = (blk, t, def, mix) => {
+			if (!blk?.timestamps?.length)
+				return def;
+			const a = blk.timestamps.length <= ai || ai < 0 ? 0 : ai;
+			const ts = blk.timestamps[a], vs = blk.values[a];
+			if (!ts?.length)
+				return def;
+			if (ts.length === 1 || t <= ts[0])
+				return vs[0];
+			if (t >= ts[ts.length - 1])
+				return vs[vs.length - 1];
+			let lo = 0, hi = ts.length - 1;
+			while (lo < hi) {
+				const mid = (lo + hi + 1) >> 1;
+				if (ts[mid] <= t) lo = mid; else hi = mid - 1;
+			}
+			const dt = ts[lo + 1] - ts[lo];
+			if (blk.interpolation === 0 || dt <= 0)
+				return vs[lo];
+			return mix(vs[lo], vs[lo + 1], Math.min((t - ts[lo]) / dt, 1));
+		};
+
+		const tracks = [];
+		const add_track = (tl, comps, fn) => {
+			const frames = tl < 0 ? 1 : timelines[tl].frames;
+			const values = new Float32Array(frames * comps);
+			for (let k = 0; k < frames; k++)
+				values.set(fn(frame_time(tl, k)), k * comps);
+			tracks.push({ tl, comps, frames, values });
+			return tracks.length - 1;
+		};
+
+		// 4x4 helpers, column-major (the viewer's)
+		const mmul = (a, b) => {
+			const o = new Array(16);
+			for (let c = 0; c < 4; c++)
+				for (let r = 0; r < 4; r++)
+					o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+			return o;
+		};
+		const mtrans = (x, y, z) => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1];
+		const mscale = (x, y, z) => [x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1];
+		const mquat = (x, y, z, w) => {
+			const x2 = x + x, y2 = y + y, z2 = z + z, xx = x * x2, xy = x * y2, xz = x * z2, yy = y * y2, yz = y * z2, zz = z * z2, wx = w * x2, wy = w * y2, wz = w * z2;
+			return [1 - (yy + zz), xy + wz, xz - wy, 0, xy - wz, 1 - (xx + zz), yz + wx, 0, xz + wy, yz - wx, 1 - (xx + yy), 0, 0, 0, 0, 1];
+		};
+		// viewer (Y up: x, z, -y of the game's) to game axes, 3x4 rows, translation in game units
+		const to_game = (m) => {
+			const A = (r, c) => m[c * 4 + r];
+			// C = [[1,0,0],[0,0,-1],[0,1,0]]: game = C viewer; G = C A C^T
+			const C = [[1, 0, 0], [0, 0, -1], [0, 1, 0]];
+			const out = [];
+			for (let r = 0; r < 3; r++) {
+				for (let c = 0; c < 3; c++) {
+					let s = 0;
+					for (let i = 0; i < 3; i++)
+						for (let j = 0; j < 3; j++)
+							s += C[r][i] * A(i, j) * C[c][j];
+					out.push(s);
+				}
+				out.push(S * (C[r][0] * m[12] + C[r][1] * m[13] + C[r][2] * m[14]));
+			}
+			return out;
+		};
+
+		// bones: each one's local matrix (the viewer's compute_bone_matrices) on its timeline
+		const bones = [];
+		let mixed = 0;
+		for (const bone of m2.bones ?? []) {
+			const tls = [bone.translation, bone.rotation, bone.scale].map(timeline_of).filter(t => t >= 0);
+			const has = [bone.translation, bone.rotation, bone.scale].some(b => b?.timestamps?.length && b.timestamps[b.timestamps.length <= ai || ai < 0 ? 0 : ai]?.length);
+			if (new Set(tls).size > 1)
+				mixed++;
+			let track = -1;
+			if (has) {
+				const tl = tls.length ? tls[0] : -1;
+				const [px, py, pz] = bone.pivot;
+				track = add_track(tl, 12, (t) => {
+					let m = mtrans(px, py, pz);
+					const tr = track_at(bone.translation, t, null, lerpv);
+					if (tr) m = mmul(m, mtrans(tr[0], tr[1], tr[2]));
+					const q = track_at(bone.rotation, t, null, slerp);
+					if (q) m = mmul(m, mquat(q[0], q[1], q[2], q[3]));
+					const s = track_at(bone.scale, t, null, lerpv);
+					if (s) m = mmul(m, mscale(s[0], s[1], s[2]));
+					return to_game(mmul(m, mtrans(-px, -py, -pz)));
+				});
+			}
+			bones.push({ parent: bone.parentBone >= 0 && bone.parentBone < m2.bones.length ? bone.parentBone : -1, track });
+		}
+		if (mixed)
+			this.issue('skybox model: ' + mixed + ' bones animate on two clocks; sampled on the first');
+
+		// colours, texture weights, texture transforms (M2RendererGL: _update_submesh_colors, _update_tex_weights,
+		// _update_tex_matrices), each once
+		const color_track = new Map(), alpha_track = new Map(), weight_track = new Map(), tt_track = new Map();
+		const color_of = (i) => {
+			if (!color_track.has(i)) {
+				const c = m2.colors[i];
+				color_track.set(i, add_track(timeline_of(c.color), 3, (t) => track_at(c.color, t, [1, 1, 1], lerpv).slice(0, 3)));
+				alpha_track.set(i, add_track(timeline_of(c.alpha), 1, (t) => [track_at(c.alpha, t, 32767, lerp) / 32768]));
+			}
+			return [color_track.get(i), alpha_track.get(i)];
+		};
+		const weight_of = (i) => {
+			if (!weight_track.has(i)) {
+				const w = m2.textureWeights[i];
+				weight_track.set(i, add_track(timeline_of(w), 1, (t) => [track_at(w, t, 32767, lerp) / 32768]));
+			}
+			return weight_track.get(i);
+		};
+		const transform_of = (i) => {
+			if (!tt_track.has(i)) {
+				const tt = m2.textureTransforms[i];
+				const tl = [tt.translation, tt.rotation, tt.scaling].map(timeline_of).find(t => t >= 0) ?? -1;
+				tt_track.set(i, add_track(tl, 6, (t) => {
+					let m = mtrans(0, 0, 0);
+					if (tt.rotation?.values?.length) {
+						const q = track_at(tt.rotation, t, [0, 0, 0, 1], slerp);
+						m = mmul(mmul(mmul(m, mtrans(0.5, 0.5, 0)), mquat(q[0], q[1], q[2], q[3])), mtrans(-0.5, -0.5, 0));
+					}
+					if (tt.scaling?.values?.length) {
+						const s = track_at(tt.scaling, t, [1, 1, 1], lerpv);
+						m = mmul(mmul(mmul(m, mtrans(0.5, 0.5, 0)), mscale(s[0], s[1], s[2])), mtrans(-0.5, -0.5, 0));
+					}
+					if (tt.translation?.values?.length) {
+						const tr = track_at(tt.translation, t, [0, 0, 0], lerpv);
+						m = mmul(m, mtrans(tr[0], tr[1], tr[2]));
+					}
+					return [m[0], m[4], m[12], m[1], m[5], m[13]];
+				}));
+			}
+			return tt_track.get(i);
+		};
+
+		// WoW's pixel combiners as the engine draws them: [combine, texture 1 without alpha, texture 2 without alpha]
+		const COMBINE = {
+			Combiners_Opaque: [0, 1, 0], Combiners_Mod: [0, 0, 0], Combiners_Mod_Depth: [0, 0, 0], Illum: [0, 0, 0],
+			Combiners_Mod_Dual_Crossfade: [0, 0, 0], Combiners_Opaque_Alpha: [0, 1, 0], Combiners_Opaque_Alpha_Alpha: [0, 1, 0],
+			Combiners_Opaque_Mod: [1, 1, 0], Combiners_Opaque_Opaque: [1, 1, 1], Combiners_Mod_Mod: [1, 0, 0],
+			Combiners_Mod_Opaque: [1, 0, 1], Combiners_Mod_Mod_Depth: [1, 0, 0], Combiners_Opaque_ModNA_Alpha: [1, 1, 1],
+			Combiners_Mod_Mod_Mod_Const: [1, 0, 0],
+			Combiners_Opaque_Mod2x: [2, 1, 0], Combiners_Opaque_Mod2xNA: [2, 1, 1], Combiners_Mod_Mod2x: [2, 0, 0],
+			Combiners_Mod_Mod2xNA: [2, 0, 1], Combiners_Opaque_Mod2xNA_Alpha: [2, 1, 1], Combiners_Opaque_Mod2xNA_Alpha_Add: [2, 1, 1],
+			Combiners_Opaque_Mod2xNA_Alpha_3s: [2, 1, 1], Combiners_Opaque_Mod2xNA_Alpha_Alpha: [2, 1, 1],
+			Combiners_Opaque_Mod2xNA_Alpha_UnshAlpha: [2, 1, 1],
+			Combiners_Mod_Add: [3, 0, 1], Combiners_Mod_AddNA: [3, 0, 1], Combiners_Opaque_AddAlpha: [3, 1, 0],
+			Combiners_Opaque_AddAlpha_Alpha: [3, 1, 0], Combiners_Mod_AddAlpha: [3, 0, 0], Combiners_Mod_AddAlpha_Alpha: [3, 0, 0],
+			Combiners_Opaque_AddAlpha_Wgt: [3, 1, 0], Combiners_Mod_AddAlpha_Wgt: [3, 0, 0], Combiners_Mod_Add_Alpha: [3, 0, 1],
+			Combiners_Opaque_Mod_Add_Wgt: [3, 1, 0]
+		};
+		// the texture coordinates of each texture by WoW's vertex shader (0 UV1, 1 UV2, 2 sphere map) and edge fade
+		const UVS = {
+			Diffuse_T1: [0, 0], Diffuse_Env: [2, 2], Diffuse_T1_T2: [0, 1], Diffuse_T1_Env: [0, 2], Diffuse_Env_T1: [2, 0],
+			Diffuse_Env_Env: [2, 2], Diffuse_T1_Env_T1: [0, 2], Diffuse_T1_T1: [0, 0], Diffuse_T1_T1_T1: [0, 0],
+			Diffuse_EdgeFade_T1: [0, 0, 1], Diffuse_T2: [1, 1], Diffuse_T1_Env_T2: [0, 2], Diffuse_EdgeFade_T1_T2: [0, 1, 1],
+			Diffuse_EdgeFade_Env: [2, 2, 1], Diffuse_T1_T2_T1: [0, 1], Diffuse_T1_T2_T3: [0, 1], Color_T1_T2_T3: [1, 1],
+			BW_Diffuse_T1: [0, 0], BW_Diffuse_T1_T2: [0, 1]
+		};
+		const textures = [], texture_index = new Map();
+		const texture_of = async (fid, tex_flags, no_alpha) => {
+			const key = fid + (no_alpha ? '_na' : '');
+			if (texture_index.has(key))
+				return texture_index.get(key);
+			const rel = this.texture_dir + '/skym_' + key;
+			try {
+				const blp = new BLPFile(await casc.getFile(fid));
+				const full = path.join(this.game, rel + '.png');
+				await fsp.mkdir(path.dirname(full), { recursive: true });
+				await blp.toPNG(no_alpha ? 0b0111 : 0b1111).writeToFile(full);
+				this.files.push(rel + '.png');
+			} catch (e) {
+				this.issue('skybox texture ' + fid + ' not exported (' + e.message + ')');
+				texture_index.set(key, -1);
+				return -1;
+			}
+			// (M2 texture flags: 1 wrap u, 2 wrap v; the engine clamps both or neither)
+			textures.push({ path: rel, flags: (tex_flags & 3) === 3 ? 0 : 1 });
+			texture_index.set(key, textures.length - 1);
+			return textures.length - 1;
+		};
+		const hash = (s) => { let h = 0; for (const ch of s ?? '') h = (h * 31 + ch.charCodeAt(0)) | 0; return h; };
+
+		// batches: every texture unit of the skin, in WoW's order (priority plane, then as in the file)
+		const units = skin.textureUnits.map((tu, i) => ({ tu, i })).sort((a, b) => ((a.tu.priority ?? 0) - (b.tu.priority ?? 0)) || (a.i - b.i));
+		const batches = [];
+		for (const { tu } of units) {
+			const sm = skin.subMeshes[tu.skinSectionIndex];
+			if (!sm)
+				continue;
+			const mat = m2.materials?.[tu.materialIndex] ?? { blendingMode: 0, flags: 0 };
+			const ps = ShaderMapper.getPixelShader(tu.textureCount, tu.shaderID) ?? 'Combiners_Mod';
+			const vs = ShaderMapper.getVertexShader(tu.textureCount, tu.shaderID) ?? 'Diffuse_T1';
+			let [combine, na0, na1] = COMBINE[ps] ?? [0, 0, 0];
+			const uvs = UVS[vs] ?? [0, 0];
+			const tex = [-1, -1], ttk = [-1, -1];
+			const n = Math.min(tu.textureCount, 2);
+			for (let j = 0; j < n; j++) {
+				const ti = m2.textureCombos[tu.textureComboIndex + j];
+				const t = m2.textures[ti];
+				if (!t || !(t.fileDataID > 0))
+					continue;
+				tex[j] = await texture_of(t.fileDataID, t.flags, j ? na1 : na0);
+				const lk = m2.textureTransformsLookup?.[tu.textureTransformComboIndex + j];
+				if (uvs[j] !== 2 && lk !== undefined && lk < (m2.textureTransforms?.length ?? 0))
+					ttk[j] = transform_of(lk);
+			}
+			if (tex[1] < 0)
+				combine = 0;
+			const [ct, at] = tu.colorIndex < (m2.colors?.length ?? 0) ? color_of(tu.colorIndex) : [-1, -1];
+			const wl = m2.transparencyLookup?.[tu.textureWeightComboIndex];
+			const wt = wl !== undefined && wl < (m2.textureWeights?.length ?? 0) ? weight_of(wl) : -1;
+			batches.push([sm.triangleStart, sm.triangleCount, mat.blendingMode, combine, mat.flags, uvs[0], uvs[1], uvs[2] ?? 0,
+				tex[0], tex[1], ttk[0], ttk[1], ct, at, wt, hash(ps)]);
+		}
+
+		// the sky dome's colours over WoW's day (every 10 half-minutes)
+		const sky_frames = this.light_order ? 288 : 0;
+		const sky = new Float32Array(sky_frames * 18);
+		for (let k = 0; k < sky_frames; k++) {
+			const s = this.mix_light(this.fog, this.light_order, k * 10)?.sky ?? this.light?.sky;
+			for (let c = 0; c < 6; c++)
+				for (let e = 0; e < 3; e++)
+					sky[k * 18 + c * 3 + e] = s?.[c]?.[e] ?? 0;
+		}
+
+		// geometry, game axes
+		const nv = m2.vertices.length / 3;
+		const idx = skin.triangles.map(i => skin.indices[i]);
+		let radius = 0;
+		const vb = Buffer.alloc(nv * 48);
+		for (let i = 0; i < nv; i++) {
+			const v = m2.vertices, nr = m2.normals, o = i * 48;
+			const p = [v[i * 3] * S, -v[i * 3 + 2] * S, v[i * 3 + 1] * S];
+			radius = Math.max(radius, Math.hypot(...p));
+			p.forEach((x, k) => vb.writeFloatLE(x, o + k * 4));
+			[nr[i * 3], -nr[i * 3 + 2], nr[i * 3 + 1]].forEach((x, k) => vb.writeFloatLE(x, o + 12 + k * 4));
+			vb.writeFloatLE(m2.uv[i * 2], o + 24); vb.writeFloatLE(m2.uv[i * 2 + 1], o + 28);
+			vb.writeFloatLE(m2.uv2?.[i * 2] ?? 0, o + 32); vb.writeFloatLE(m2.uv2?.[i * 2 + 1] ?? 0, o + 36);
+			for (let k = 0; k < 4; k++) {
+				vb.writeUInt8(m2.boneIndices?.[i * 4 + k] ?? 0, o + 40 + k);
+				vb.writeUInt8(m2.boneWeights?.[i * 4 + k] ?? (k ? 0 : 255), o + 44 + k);
+			}
+		}
+
+		const parts = [];
+		const ints = (...a) => { const b = Buffer.alloc(a.length * 4); a.forEach((x, i) => b.writeInt32LE(x | 0, i * 4)); parts.push(b); };
+		const floats = (a) => { parts.push(Buffer.from(new Float32Array(a).buffer)); };
+		parts.push(Buffer.from('TWSK', 'latin1'));
+		ints(1, flags);
+		floats([radius]);
+		ints(nv, idx.length, textures.length, batches.length, bones.length, timelines.length, tracks.length, sky_frames);
+		for (const t of textures) {
+			const b = Buffer.alloc(68);
+			b.write(t.path.slice(0, 63), 0, 'latin1');
+			b.writeInt32LE(t.flags, 64);
+			parts.push(b);
+		}
+		for (const t of timelines) {
+			ints(t.mode);
+			floats([t.dur]);
+			ints(t.frames);
+		}
+		for (const t of tracks) {
+			ints(t.tl, t.comps, t.frames);
+			parts.push(Buffer.from(t.values.buffer));
+		}
+		for (const b of bones)
+			ints(b.parent, b.track);
+		for (const b of batches)
+			ints(...b);
+		parts.push(vb);
+		const ib = Buffer.alloc(idx.length * 2);
+		idx.forEach((x, i) => ib.writeUInt16LE(x, i * 2));
+		parts.push(ib);
+		floats(sky);
+		const rel = 'maps/' + this.name + '.twsky';
+		await this.write(rel, Buffer.concat(parts));
+		this.sky_model_path = rel;
+		this.sky_model_info = { file_data_id: info.file_data_id, flags, vertexes: nv, batches: batches.length, bones: bones.length, timelines: timelines.map(t => t.mode + ':' + t.dur + ':' + t.frames), tracks: tracks.length, textures: textures.length, anim: ai >= 0 ? m2.animations[ai].id : -1, shaders: [...new Set(units.map(({ tu }) => ShaderMapper.getVertexShader(tu.textureCount, tu.shaderID) + '/' + ShaderMapper.getPixelShader(tu.textureCount, tu.shaderID) + '/b' + (m2.materials?.[tu.materialIndex]?.blendingMode)))] };
+		return true;
 	}
 
 	/** The collision BSP (NicJK's writer, a copy in the tools folder): maps/<name>.bsp in the game folder. */
