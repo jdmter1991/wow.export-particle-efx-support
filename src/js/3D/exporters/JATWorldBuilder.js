@@ -2316,8 +2316,12 @@ class JATWorldBuilder {
 		};
 		const hash = (s) => { let h = 0; for (const ch of s ?? '') h = (h * 31 + ch.charCodeAt(0)) | 0; return h; };
 
-		// batches: every texture unit of the skin, in WoW's order (priority plane, then as in the file)
-		const units = skin.textureUnits.map((tu, i) => ({ tu, i })).sort((a, b) => ((a.tu.priority ?? 0) - (b.tu.priority ?? 0)) || (a.i - b.i));
+		// batches: every texture unit of the skin, in M2RendererGL's order (priority plane, material layer, then the
+		// blend mode: opaque, alpha key, alpha, then the adds and mods), else as in the file
+		const EGX = [0, 1, 2, 10, 3, 4, 5, 13];
+		const blend_of = (tu) => EGX[m2.materials?.[tu.materialIndex]?.blendingMode ?? 0] ?? 0;
+		const units = skin.textureUnits.map((tu, i) => ({ tu, i })).sort((a, b) => ((a.tu.priority ?? 0) - (b.tu.priority ?? 0))
+			|| ((a.tu.materialLayer ?? 0) - (b.tu.materialLayer ?? 0)) || (blend_of(a.tu) - blend_of(b.tu)) || (a.i - b.i));
 		const batches = [];
 		for (const { tu } of units) {
 			const sm = skin.subMeshes[tu.skinSectionIndex];
