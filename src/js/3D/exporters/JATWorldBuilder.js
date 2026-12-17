@@ -99,6 +99,34 @@ function fix_color_vertex_alpha(colors, amb_color, wmo_flags, group_flags, trans
 	}
 }
 
+// The Weather.db2 rows WoW's servers send as weather states (TrinityCore's WeatherState): fine, fog, drizzle,
+// light / medium / heavy rain, light / medium / heavy snow, light / medium / heavy sandstorm, thunders
+const WOW_WEATHER_STATES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 22, 41, 42, 86];
+// WoW's storm lightning (Lightning.db2 row 12, the one a Weather row uses), for thunderstorms
+const WOW_THUNDER_LIGHTNING = 12;
+// The weather WoW's servers give each zone (the zone weather tables of the emulators, AzerothCore game_weather, and
+// warcraft.wiki.gg's Weather effects list): Elwynn and Stormwind, Durotar and Orgrimmar, Arathi Basin rain; Alterac
+// Valley snow; the other battlegrounds, Eversong and Silvermoon, and Argus none
+const WOW_ZONE_CLIMATE = [
+	['stormwind', ['rain']], ['elwynn', ['rain']], ['orgrimmar', ['rain']], ['durotar', ['rain']],
+	['arathibasin', ['rain']], ['alteracvalley', ['snow']], ['tanaris', ['sand']], ['silithus', ['sand']],
+	['uldum', ['sand']], ['badlands', ['sand']], ['dunmorogh', ['snow']], ['winterspring', ['snow']]
+];
+// an AudioBuffer as a 16-bit PCM .wav (mono or stereo)
+const wav16 = (buf) => {
+	const ch = Math.min(buf.numberOfChannels, 2), n = buf.length, rate = buf.sampleRate;
+	const out = Buffer.alloc(44 + n * ch * 2);
+	out.write('RIFF', 0); out.writeUInt32LE(36 + n * ch * 2, 4); out.write('WAVE', 8); out.write('fmt ', 12);
+	out.writeUInt32LE(16, 16); out.writeUInt16LE(1, 20); out.writeUInt16LE(ch, 22); out.writeUInt32LE(rate, 24);
+	out.writeUInt32LE(rate * ch * 2, 28); out.writeUInt16LE(ch * 2, 32); out.writeUInt16LE(16, 34); out.write('data', 36);
+	out.writeUInt32LE(n * ch * 2, 40);
+	const data = [...Array(ch)].map((_, c) => buf.getChannelData(c));
+	for (let i = 0, o = 44; i < n; i++)
+		for (let c = 0; c < ch; c++, o += 2)
+			out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(data[c][i] * 32767))), o);
+	return out;
+};
+
 const LIQUID_COLORS = {
 	water: [0.0, 0.2, 0.5],
 	ocean: [0.0, 0.1, 0.4],
@@ -1115,6 +1143,14 @@ class JATWorldBuilder {
 				if (d)
 					this.day.push({ time, sun: await this.wow_sun_dir(d.top_param, time), ...d.light, sky: d.sky, river: d.river, ocean: d.ocean, fog_end: d.fog_end });
 			}
+			// WoW's day in bad weather (the storm LightParams of every zone, Light.LightParamsID[2]): the renderer blends
+			// towards it by the weather's strength (write_twlight's storm lines)
+			this.storm = [];
+			for (let time = 0; time < 2880; time += 60) {
+				const d = this.mix_light(fog, order, time, 2);
+				if (d)
+					this.storm.push({ time, sun: await this.wow_sun_dir(d.top_param, time), ...d.light, sky: d.sky, river: d.river, ocean: d.ocean, fog_start: d.fog_start, fog_density: d.fog_density, fog_end: d.fog_end, fog_color: d.fog_color });
+			}
 			// the viewer's sky renderer (write_sky) draws these colours too
 			fog._sky_colors = sky;
 			this.fog = fog;
@@ -1142,12 +1178,21 @@ class JATWorldBuilder {
 	 * half-minutes): ambient, horizon, ground and direct colours, the six sky colours, the close river and ocean
 	 * colours, the fog end (yards) and the LightParams of the strongest zone. Null without any.
 	 */
-	mix_light(fog, order, time) {
+	mix_light(fog, order, time, slot = 0) {
 		const mixv = (a, b, t) => a.map((v, k) => v + (b[k] - v) * t);
-		let light = null, sky = null, river = null, ocean = null, fog_end = 0, top_param = 0, top_blend = -1;
-		for (const { light_param_id, blend } of order) {
-			if (light_param_id <= 0)
+		let light = null, sky = null, river = null, ocean = null, fog_end = 0, fog_start = 0, fog_density = 0, fog_color = null, top_param = 0, top_blend = -1;
+		// (slot 2: each light zone's storm LightParams, Light.LightParamsID[2], which WoW shows in rain, snow, sand
+		// and fog; a zone without one keeps its clear light)
+		const slot_of = (pid) => {
+			if (!slot)
+				return pid;
+			const l = (fog._default_light && fog._default_light.light_params[0] === pid) ? fog._default_light : fog._lights.find(l => l.light_params[0] === pid);
+			return (l && l.light_params[slot] > 0) ? l.light_params[slot] : pid;
+		};
+		for (const { light_param_id: clear_id, blend } of order) {
+			if (clear_id <= 0)
 				continue;
+			const light_param_id = slot_of(clear_id);
 			const r = fog._calc_fog_for_param(light_param_id, time);
 			if (!r)
 				continue;
@@ -1158,6 +1203,9 @@ class JATWorldBuilder {
 				river = [...r.liquid_colors.close_river_color];
 				ocean = [...r.liquid_colors.close_ocean_color];
 				fog_end = r.fog_end;
+				fog_start = r.fog_start;
+				fog_density = r.fog_density;
+				fog_color = [...r.fog_color];
 			} else {
 				light.ambient = mixv(light.ambient, lc0.ambient, blend);
 				light.horizon = mixv(light.horizon, lc0.horizon_ambient, blend);
@@ -1167,6 +1215,9 @@ class JATWorldBuilder {
 				river = mixv(river, r.liquid_colors.close_river_color, blend);
 				ocean = mixv(ocean, r.liquid_colors.close_ocean_color, blend);
 				fog_end += (r.fog_end - fog_end) * blend;
+				fog_start += (r.fog_start - fog_start) * blend;
+				fog_density += (r.fog_density - fog_density) * blend;
+				fog_color = mixv(fog_color, r.fog_color, blend);
 			}
 			if (blend >= top_blend) {
 				top_blend = blend;
@@ -1179,7 +1230,7 @@ class JATWorldBuilder {
 		const zero = (c) => Math.max(...c) < 0.004;
 		if (zero(light.horizon)) light.horizon = [...light.ambient];
 		if (zero(light.ground)) light.ground = [...light.ambient];
-		return { light, sky, river, ocean, fog_end, top_param };
+		return { light, sky, river, ocean, fog_end, fog_start, fog_density, fog_color, top_param };
 	}
 
 	/**
@@ -1806,77 +1857,192 @@ class JATWorldBuilder {
 			// sky top, sky fog (the horizon), close river, close ocean (r g b each)
 			// the sky box at times of day (sky_<time>_<face>, write_sky), cross-faded by the renderer
 			...(this.sky_slices ?? []).sort((a, b) => a.time - b.time).map(sl => 'skyslice ' + sl.time + ' ' + sl.prefix),
+			// the same in bad weather (the storm LightParams' sky)
+			...(this.storm_slices ?? []).sort((a, b) => a.time - b.time).map(sl => 'stormslice ' + sl.time + ' ' + sl.prefix),
 			// the live WoW sky (write_sky_model; the engine's r_tworldWoWSky)
 			...(this.sky_model_path ? ['skymodel ' + this.sky_model_path] : []),
 			...(this.day ?? []).map(d => 'day ' + d.time + ' ' + f([...d.sun.map(v => v / (Math.hypot(...d.sun) || 1)), ...d.direct, ...d.ambient, ...d.horizon, ...d.ground, ...d.sky[0], ...d.sky[5], ...d.river, ...d.ocean])),
+			// WoW's day in bad weather, the same 27 values from the storm LightParams, then its fog: start and end (game
+			// units) and colour (the renderer's WoW weather blends towards these by the weather's strength)
+			...(this.storm ?? []).map(d => 'storm ' + d.time + ' ' + f([...d.sun.map(v => v / (Math.hypot(...d.sun) || 1)), ...d.direct, ...d.ambient, ...d.horizon, ...d.ground, ...d.sky[0], ...d.sky[5], ...d.river, ...d.ocean, Math.max(0, d.fog_start) * UNITS_PER_YARD, d.fog_density * 0.0005 / UNITS_PER_YARD, d.fog_end * UNITS_PER_YARD, ...d.fog_color])),
 			''
 		].join('\n'));
 	}
 
 	/**
-	 * maps/<name>.twweather: WoW's weather kinds for NicJK's g_wowWeather (game G_WoWWeatherFrame, renderer "wow"
-	 * world effect). Which weather a zone has is the server's choice, not in the client's data, so the map's default
-	 * is none; for each kind (Weather.db2 Type 1 rain, 2 snow, 3 sand) the most used effect texture of that kind, or
-	 * the client's own (textures/weather/raindrop01, snowflake01, weathermistgrainy01: every row of this build leaves
-	 * its texture to the client), exported to the map's texture folder, and its colour: "<kind> <texture> <r> <g> <b>".
+	 * maps/<name>.twweather (version 2): WoW's weather for NicJK's g_wowWeather (game G_WoWWeatherFrame, renderer
+	 * tr_wowweather.cpp), as the client draws it:
+	 * - "climate <kinds>": the weather WoW's servers give this zone (WOW_ZONE_CLIMATE; rain, snow, sand; none = always
+	 *   fine). The game shows the host's real weather only as kinds the zone has (g_wowWeatherClimate 1).
+	 * - "state <id> <type> <sky> <count> <opacity> <r> <g> <b> <lightning> <sound>": a Weather.db2 row the server sends
+	 *   (the server's weather states are row IDs: 1 fog, 2 drizzle, 3-5 rain, 6-8 snow, 22/41/42 sandstorm, 86
+	 *   thunders); type 0 none/fog, 1 rain, 2 snow, 3 sand; sky = TransitionSkyBox, how far the light goes to the storm
+	 *   LightParams; count / opacity = OverrideCount / OverrideOpacity (0 = as the volume says); the effect colour;
+	 *   its Lightning.db2 row (0 none); its ambient sound loop (a .wav, or -).
+	 * - "volume <id> <file>": the row's particulate volumes (WeatherXParticulate), WoW's .pvdata JSON as "key value"
+	 *   lines in weather/<name>.pv, textures as weather/<fid>.png (with their alpha).
+	 * - "lightning <id> <22 numbers> <sound>": Lightning.db2's strike, end, fade and interval times (min max, seconds),
+	 *   brightness, flash and bolt colours, ground / bolt / cloud brightness and the thunder sound.
+	 * The volumes, textures and sounds are shared by all maps (the weather/ folder).
 	 */
 	async write_weather() {
 		const core = require('../../core');
 		if (!core.view?.casc)
 			return;
-		let rows;
-		try {
-			const WDCReader = require('../../db/WDCReader');
-			const db = new WDCReader('DBFilesClient/Weather.db2');
-			await db.parse();
-			rows = [...db.getAllRows().values()];
-		} catch (e) {
-			this.issue('Weather.db2 not read (' + e.message + '): no WoW weather textures');
+		const WDCReader = require('../../db/WDCReader');
+		const table = async (n) => {
+			try {
+				const db = new WDCReader('DBFilesClient/' + n + '.db2');
+				await db.parse();
+				return [...db.getAllRows().values()];
+			} catch (e) {
+				this.issue(n + '.db2 not read (' + e.message + ')');
+				return [];
+			}
+		};
+		const weather = await table('Weather');
+		if (!weather.length)
 			return;
-		}
+		const wxp = await table('WeatherXParticulate');
+		const lightning = await table('Lightning');
+		const soundAmb = await table('SoundAmbience');
+		const kitEntries = await table('SoundKitEntry');
 		const BLPFile = require('../../casc/blp');
-		const lines = ['default none 0'];
-		for (const [type, kind, own] of [[1, 'rain', 186226], [2, 'snow', 186228], [3, 'sand', 396498]]) {
-			const count = new Map();
-			for (const r of rows)
-				if (r.Type === type)
-					count.set(r.EffectTextureFileDataID, (count.get(r.EffectTextureFileDataID) ?? 0) + 1);
-			const most = [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-			if (most === undefined)
-				continue;
-			const row = rows.find(r => r.Type === type && r.EffectTextureFileDataID === most);
-			const fid = most > 0 ? most : own;
-			const rel = this.texture_dir + '/weather_' + kind;
+		const listfile = require('../../casc/listfile');
+		const lines = ['twweather 2', 'climate ' + (this.weather_climate().join(' ') || 'none')];
+		const done_tex = new Map(), done_snd = new Map(), done_vol = new Map();
+
+		const texture = async (fid) => {
+			if (!fid)
+				return '-';
+			if (done_tex.has(fid))
+				return done_tex.get(fid);
+			const rel = 'weather/' + fid + '.png';
+			let out = '-';
 			try {
 				const blp = new BLPFile(await core.view.casc.getFile(fid));
-				const full = path.join(this.game, rel + '.png');
-				await fsp.mkdir(path.dirname(full), { recursive: true });
-				// WoW draws its weather from the texture's alpha, tinted by the weather's colour; the game's weather
-				// particles blend by colour: white times the alpha, as the brightness
-				// (uncompressed BGRA: the raw mip, whose alpha is byte 3 too - BLPFile.toBuffer gives zeros for it; else the
-				// decoded RGBA, a BufferWrapper)
-				const rgba = blp.encoding === 3 ? (blp.getRawMipmap(0).raw ?? blp.getRawMipmap(0)) : blp.toBuffer(0).raw;
+				const rgba = blp.toBuffer(0).raw ?? blp.toBuffer(0);
 				blp._prepare(0);
 				const png = new PNGWriter(blp.scaledWidth, blp.scaledHeight);
 				const px = png.getPixelData();
-				// (scaled so the brightest texel is white: WoW's shader brightens these faint textures, the game's
-				// particles use the texture as it is)
-				let top = 1;
-				for (let k = 3; k < px.length && k < rgba.length; k += 4)
-					top = Math.max(top, rgba[k]);
-				for (let k = 0; k < px.length; k += 4)
-					px[k] = px[k + 1] = px[k + 2] = px[k + 3] = Math.min(255, Math.round((rgba[k + 3] ?? 0) * 255 / top));
+				for (let k = 0; k < px.length && k < rgba.length; k++)
+					px[k] = rgba[k];
+				const full = path.join(this.game, rel);
+				await fsp.mkdir(path.dirname(full), { recursive: true });
 				await png.write(full);
-				this.files.push(rel + '.png');
+				this.files.push(rel);
+				out = rel;
 			} catch (e) {
 				this.issue('weather texture ' + fid + ' not exported (' + e.message + ')');
-				continue;
 			}
-			const c = Array.isArray(row?.EffectColor) ? row.EffectColor : [1, 1, 1];
-			const col = c.map(v => Math.min(Math.max(v > 1.001 ? v / 255 : v, 0), 1));
-			lines.push(kind + ' ' + rel + ' ' + col.map(v => v.toFixed(3)).join(' '));
+			done_tex.set(fid, out);
+			return out;
+		};
+		// a SoundKit's first file as a .wav (the game plays .wav and .mp3; WoW's are Ogg Vorbis, decoded here)
+		const sound = async (kit) => {
+			if (!kit)
+				return '-';
+			if (done_snd.has(kit))
+				return done_snd.get(kit);
+			let out = '-';
+			const entry = kitEntries.find(e => e.SoundKitID === kit);
+			if (entry?.FileDataID) {
+				const rel = 'sound/wow/weather/' + entry.FileDataID + '.wav';
+				try {
+					const file = await core.view.casc.getFile(entry.FileDataID);
+					file.seek(0);
+					const bytes = Buffer.from(file.readUInt8(file.byteLength));
+					const ctx = new OfflineAudioContext(1, 1, 44100);
+					const buf = await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+					await fsp.mkdir(path.dirname(path.join(this.game, rel)), { recursive: true });
+					await fsp.writeFile(path.join(this.game, rel), wav16(buf));
+					this.files.push(rel);
+					out = rel;
+				} catch (e) {
+					this.issue('weather sound ' + entry.FileDataID + ' not exported (' + e.message + ')');
+				}
+			}
+			done_snd.set(kit, out);
+			return out;
+		};
+		const volume = async (fid) => {
+			if (done_vol.has(fid))
+				return done_vol.get(fid);
+			let out = null;
+			try {
+				const file = await core.view.casc.getFile(fid);
+				file.seek(0);
+				const raw = Buffer.from(file.readUInt8(file.byteLength));
+				// (header: a type, 0 = JSON, then 0x932c64b4)
+				const json = JSON.parse(raw.toString('utf8', 8).replace(/\0+$/, ''));
+				const name = (listfile.getByID(fid) ?? String(fid)).replace(/^.*\//, '').replace(/\.pvdata$/i, '');
+				const kv = [];
+				const flat = (pre, v) => {
+					if (v && typeof v === 'object' && !Array.isArray(v)) {
+						for (const [k, x] of Object.entries(v))
+							flat(pre ? pre + '.' + k : k, x);
+					} else if (Array.isArray(v)) {
+						kv.push(pre + ' ' + v.length + ' ' + v.map(n => typeof n === 'object' ? [n.x, n.y, n.z ?? 0].join(' ') : n).join(' '));
+					} else {
+						kv.push(pre + ' ' + (typeof v === 'boolean' ? (v ? 1 : 0) : v));
+					}
+				};
+				flat('', json);
+				kv.push('texture ' + await texture(json.textureID));
+				kv.push('groundTexture ' + await texture(json.groundTextureID));
+				const rel = 'weather/' + name + '.pv';
+				await this.write(rel, kv.join('\n') + '\n');
+				out = rel;
+			} catch (e) {
+				this.issue('weather volume ' + fid + ' not exported (' + e.message + ')');
+			}
+			done_vol.set(fid, out);
+			return out;
+		};
+		const used_lightning = new Set();
+		for (const id of WOW_WEATHER_STATES) {
+			const r = weather.find(w => w.ID === id);
+			if (!r)
+				continue;
+			const amb = soundAmb.find(a => a.ID === r.SoundAmbienceID);
+			const kit = r.AmbienceID || (Array.isArray(amb?.AmbienceID) ? amb.AmbienceID[0] : amb?.AmbienceID) || 0;
+			const c = Array.isArray(r.EffectColor) ? r.EffectColor : [1, 1, 1];
+			const sky = r.Field_9_0_1_33978_001 === 1 ? 1 : r.TransitionSkyBox;
+			lines.push(['state', id, r.Type, (+sky).toFixed(3), (+r.OverrideCount).toFixed(3), (+r.OverrideOpacity).toFixed(3),
+				...c.map(v => Math.min(Math.max(v > 1.001 ? v / 255 : v, 0), 1).toFixed(3)), r.LightningID ?? 0, await sound(kit)].join(' '));
+			if (r.LightningID)
+				used_lightning.add(r.LightningID);
+			for (const x of wxp.filter(x => x.ParentWeatherID === id)) {
+				const v = await volume(x.FileDataID);
+				if (v)
+					lines.push('volume ' + id + ' ' + v);
+			}
+		}
+		// the thunderstorm's lightning (WOW_THUNDER_LIGHTNING: WoW's own storm lightning row), with any a state names
+		used_lightning.add(WOW_THUNDER_LIGHTNING);
+		for (const id of used_lightning) {
+			const l = lightning.find(l => l.ID === id);
+			if (!l)
+				continue;
+			const rgb = (n) => { const u = n >>> 0; return [(u >> 16) & 255, (u >> 8) & 255, u & 255].map(v => (v / 255).toFixed(3)); };
+			lines.push(['lightning', id, l.MinStrikeTime, l.MaxStrikeTime, l.MinEndTime, l.MaxEndTime, l.MinFadeTime, l.MaxFadeTime,
+				l.MinIntervalTime, l.MaxIntervalTime, l.Brightness, ...rgb(l.FlashColor), ...rgb(l.BoltColor),
+				l.GroundBrightnessScalar, l.BoltBrightnessScalar, l.CloudBrightnessScalar, l.MinStrikeStrength, l.MaxStrikeStrength,
+				await sound((Array.isArray(l.SoundKitID) ? l.SoundKitID : [l.SoundKitID]).find(k => k > 0) ?? 0)].join(' '));
 		}
 		await this.write('maps/' + this.name + '.twweather', lines.join('\n') + '\n');
+	}
+
+	/**
+	 * The weather WoW's servers give this map's zone (WOW_ZONE_CLIMATE, by the map's name), as kinds: rain, snow,
+	 * sand. Empty: always fine.
+	 */
+	weather_climate() {
+		const key = (this.name + ' ' + this.title).toLowerCase().replace(/[^a-z]/g, '');
+		for (const [match, kinds] of WOW_ZONE_CLIMATE)
+			if (key.includes(match))
+				return kinds;
+		return [];
 	}
 
 	/**
@@ -1922,8 +2088,14 @@ class JATWorldBuilder {
 			const norm = (a) => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
 			// the sky at each time: the viewer's time (the map's sky box, sky_<face>), then WoW's day in slices
 			// (sky_<time>_<face>, the renderer's day/night: .twlight "skyslice" lines)
-			for (const time of [...new Set([VIEWER_TIME_OF_DAY, ...SKY_SLICE_TIMES])]) {
-				const cols = time === VIEWER_TIME_OF_DAY ? colors : (this.mix_light(this.fog, this.light_order, time)?.sky ?? colors);
+			// and the same slices in bad weather (the storm LightParams' sky colours: skystorm_<time>_<face>, .twlight
+			// "stormslice" lines; the renderer blends them over by the weather's strength)
+			// (sky_only_storm: only these, the map's other slices kept)
+			const passes = this.sky_only_storm ? [] : [...new Set([VIEWER_TIME_OF_DAY, ...SKY_SLICE_TIMES])].map(time => ({ time, storm: false }));
+			if (this.storm?.length && this.sky_storm !== false)
+				passes.push(...SKY_SLICE_TIMES.map(time => ({ time, storm: true })));
+			for (const { time, storm } of passes) {
+				const cols = storm ? (this.mix_light(this.fog, this.light_order, time, 2)?.sky ?? colors) : time === VIEWER_TIME_OF_DAY ? colors : (this.mix_light(this.fog, this.light_order, time)?.sky ?? colors);
 				dome.set_sky_colors(cols);
 				box.update(new Float32Array(eye), 0, time);
 				const vw = [];
@@ -1941,7 +2113,7 @@ class JATWorldBuilder {
 					gl.readPixels(0, 0, N, N, gl.RGBA, gl.UNSIGNED_BYTE, px);
 					vw.push({ f, r: x, u: y, px });
 				}
-				views.push({ time, vw });
+				views.push({ time, storm, vw });
 			}
 		} finally {
 			box.dispose();
@@ -1955,8 +2127,10 @@ class JATWorldBuilder {
 			rt: (s, t) => [1, -s, t], lf: (s, t) => [-1, s, t], bk: (s, t) => [s, 1, t],
 			ft: (s, t) => [-s, -1, t], up: (s, t) => [-t, -s, 1], dn: (s, t) => [t, -s, -1]
 		};
-		this.sky_slices = [];
-		for (const { time, vw: views_t } of views)
+		if (!this.sky_only_storm)
+			this.sky_slices = [];
+		this.storm_slices = [];
+		for (const { time, storm, vw: views_t } of views)
 		for (const face of ['rt', 'lf', 'bk', 'ft', 'up', 'dn']) {
 			const views = views_t;
 			const png = new PNGWriter(W, W);
@@ -1978,10 +2152,10 @@ class JATWorldBuilder {
 					const si = (row * N + col) * 4, di = (v * W + u) * 4;
 					out[di] = best.px[si]; out[di + 1] = best.px[si + 1]; out[di + 2] = best.px[si + 2]; out[di + 3] = 255;
 				}
-			const stem = time === VIEWER_TIME_OF_DAY ? 'sky_' : 'sky_' + String(time).padStart(4, '0') + '_';
+			const stem = storm ? 'skystorm_' + String(time).padStart(4, '0') + '_' : time === VIEWER_TIME_OF_DAY ? 'sky_' : 'sky_' + String(time).padStart(4, '0') + '_';
 			const rel = this.texture_dir + '/' + stem + face + '.png';
 			if (face === 'rt' && SKY_SLICE_TIMES.includes(time))
-				this.sky_slices.push({ time, prefix: this.texture_dir + '/' + stem });
+				(storm ? this.storm_slices : this.sky_slices).push({ time, prefix: this.texture_dir + '/' + stem });
 			await fsp.mkdir(path.dirname(path.join(this.game, rel)), { recursive: true });
 			await png.write(path.join(this.game, rel));
 			this.files.push(rel);
