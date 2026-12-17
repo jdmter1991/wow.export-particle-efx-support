@@ -29,6 +29,8 @@ const COLLISION_LIMIT = 65000; // collision has to stay within this many units o
 const TWMAT_BLEND = 1;
 const TWMAT_WATER = 1 << 1;
 const VIEWER_TIME_OF_DAY = 1440;
+/** WoW's day in sky slices (half-minutes): every 3 hours, for the renderer's day/night sky. */
+const SKY_SLICE_TIMES = [0, 360, 720, 1080, 1440, 1800, 2160, 2520];
 // The direction of WoW's sun light over the day (WebWowViewerCpp, wowViewerLib/src/engine/algorithms/mathHelper.cpp:
 // directionalLightPhiTable / directionalLightThetaTable, InterpTable, polarToCartesian; used by
 // DayNightLightHolder::calcDirectColorDir as the exterior direct light's direction, "from the light"): polar angle
@@ -145,6 +147,7 @@ class JATWorldBuilder {
 		this.water_boxes = []; // [[x0, y0, z0], [x1, y1, z1]] game units
 		this.light = null; // WoW light at the map's middle (see read_light)
 		this.unit_color = new Map(); // "<obj file>|<mtl name>" -> M2 batch colour { rgb, a } (blends_of)
+		this.unit_fx_of = new Map(); // "<obj file>|<mtl name>" -> WoW effect of the batch (unit_fx)
 		this.sky_shader = this.texture_dir + '/sky';
 		this.issues = [];
 		this.materials = []; // { shader, tex, kind }
@@ -169,8 +172,26 @@ class JATWorldBuilder {
 		this.files.push(rel);
 	}
 
+	/** A texture file copied into the map's texture folder once: its game path without the extension. */
+	async texture_ref(file) {
+		let tex = this.textures.get(file.toLowerCase());
+		if (!tex) {
+			const taken = new Set(this.textures.values());
+			const base = slug(path.basename(file, path.extname(file)), 30);
+			tex = this.texture_dir + '/' + base;
+			for (let n = 1; taken.has(tex); n++)
+				tex = this.texture_dir + '/' + base.slice(0, 26) + '_' + n;
+			const full = path.join(this.game, tex + path.extname(file).toLowerCase());
+			await fsp.mkdir(path.dirname(full), { recursive: true });
+			await fsp.copyFile(file, full);
+			this.files.push(tex + path.extname(file).toLowerCase());
+			this.textures.set(file.toLowerCase(), tex);
+		}
+		return tex;
+	}
+
 	/** The material (shader) of a texture file, copied into the map's texture folder once. */
-	async material_for(file, kind, blend = null, color = null) {
+	async material_for(file, kind, blend = null, color = null, fx = null) {
 		// blend: how WoW draws it - 'key' (alpha test), 'blend' (alpha blend), 'add', 'mod', 'mod2x', or null (an M2's
 		// default alpha test, opaque for the rest)
 		if (blend === null && kind === 'm2')
@@ -188,7 +209,7 @@ class JATWorldBuilder {
 			else
 				opacity = color.a;
 		}
-		const key = (file ?? '') + '|' + kind + '|' + blend + '|' + tint.map(v => v.toFixed(3)).join(',') + '|' + opacity.toFixed(3);
+		const key = (file ?? '') + '|' + kind + '|' + blend + '|' + tint.map(v => v.toFixed(3)).join(',') + '|' + opacity.toFixed(3) + '|' + (fx?.key ?? '');
 		if (this.material_index.has(key))
 			return this.material_index.get(key);
 
@@ -196,19 +217,7 @@ class JATWorldBuilder {
 		if (file) {
 			try {
 				await fsp.access(file);
-				let tex = this.textures.get(file.toLowerCase());
-				if (!tex) {
-					const taken = new Set(this.textures.values());
-					const base = slug(path.basename(file, path.extname(file)), 30);
-					tex = this.texture_dir + '/' + base;
-					for (let n = 1; taken.has(tex); n++)
-						tex = this.texture_dir + '/' + base.slice(0, 26) + '_' + n;
-					const full = path.join(this.game, tex + path.extname(file).toLowerCase());
-					await fsp.mkdir(path.dirname(full), { recursive: true });
-					await fsp.copyFile(file, full);
-					this.files.push(tex + path.extname(file).toLowerCase());
-					this.textures.set(file.toLowerCase(), tex);
-				}
+				const tex = await this.texture_ref(file);
 				shader = tex + ({ key: '_c', blend: '_b', add: '_a', addalpha: '_aa', premul: '_pa', mod: '_m', mod2x: '_m2' }[blend] ?? '');
 				this.materials_tex = this.materials_tex ?? new Map();
 				this.materials_tex.set(shader, { tex, kind, blend });
@@ -217,14 +226,25 @@ class JATWorldBuilder {
 			}
 		}
 
+		// a WoW effect's second texture, copied the same way (maps/<name>.twfx names it)
+		let fx_tex2 = null;
+		if (fx?.tex2) {
+			try {
+				await fsp.access(fx.tex2);
+				fx_tex2 = await this.texture_ref(fx.tex2);
+			} catch (e) {
+				this.issue('effect texture not found: ' + path.relative(this.dir, fx.tex2));
+			}
+		}
+		const mfx = fx ? { ...fx, tex2: fx_tex2, mode: fx_tex2 ? fx.mode : (fx.mode & 4) } : null;
 		const same = (a, b) => a.every((v, k) => Math.abs(v - b[k]) < 0.002);
-		let index = this.materials.findIndex(m => m.shader === shader && same(m.tint ?? [1, 1, 1], tint) && Math.abs((m.opacity ?? 1) - opacity) < 0.002);
+		let index = this.materials.findIndex(m => m.shader === shader && same(m.tint ?? [1, 1, 1], tint) && Math.abs((m.opacity ?? 1) - opacity) < 0.002 && (m.fx?.key ?? '') === (mfx?.key ?? ''));
 		if (index < 0) {
 			index = this.materials.length;
 			// (blended materials go to the renderer's blended pass, drawn after the opaque world; the opacity in flag
 			// bits 8-15, 0 = opaque)
 			const a8 = opacity < 0.999 ? Math.max(1, Math.round(opacity * 255)) : 0;
-			this.materials.push({ shader, kind, tint, opacity, flags: (['blend', 'add', 'addalpha', 'premul', 'mod', 'mod2x'].includes(blend) ? TWMAT_BLEND : 0) | (a8 << 8) });
+			this.materials.push({ shader, kind, tint, opacity, fx: mfx, flags: (['blend', 'add', 'addalpha', 'premul', 'mod', 'mod2x'].includes(blend) ? TWMAT_BLEND : 0) | (a8 << 8) });
 		}
 		this.material_index.set(key, index);
 		return index;
@@ -302,9 +322,77 @@ class JATWorldBuilder {
 					if (rgb.some(v => v < 0.999) || a < 0.999)
 						this.unit_color.set(file + '|' + tex.mtlName, { rgb, a });
 				}
+				// WoW's effect cards (fog, mist, light shafts, clouds): two-texture combiners, scrolling textures, fading
+				// when seen edge-on - see unit_fx
+				const fx = (tex?.mtlName && mode !== 'key') ? this.unit_fx(j, u, file) : null;
+				if (fx && !this.unit_fx_of.has(file + '|' + tex.mtlName))
+					this.unit_fx_of.set(file + '|' + tex.mtlName, fx);
 			}
 		}
 		return out;
+	}
+
+	/**
+	 * How WoW draws a blended M2 batch beyond its first texture, for NicJK's tworld renderer (maps/<name>.twfx): the
+	 * pixel combiner of two textures (Combiners_Mod_Mod: t1 x t2, Mod_Mod2x: 2 x t1 x t2; the map viewer's
+	 * mpv_m2.fragment), the second texture on the model's second UV set (Diffuse_T1_T2), the fade of a card seen
+	 * edge-on (Diffuse_EdgeFade_*: alpha x (N.V)^2, mpv_m2.vertex calc_edge_fade) and the textures' scrolling (the
+	 * texture transforms' translation track, in UV per second). Null for an ordinary batch.
+	 */
+	unit_fx(j, u, file) {
+		const ShaderMapper = require('../ShaderMapper');
+		const n = u.textureCount ?? 1;
+		let vs = '', ps = '';
+		try {
+			vs = ShaderMapper.getVertexShader(n, u.shaderID) ?? '';
+			ps = ShaderMapper.getPixelShader(n, u.shaderID) ?? '';
+		} catch (e) {
+			return null;
+		}
+		const textures = j.textures ?? [];
+		const scroll = (k) => {
+			const ti = j.textureTransformsLookup?.[u.textureTransformComboIndex + k];
+			const tr = (ti !== undefined && ti !== 0xFFFF && ti >= 0) ? j.textureTransforms?.[ti]?.translation : null;
+			const ts = tr?.timestamps?.[0], vs_ = tr?.values?.[0];
+			if (!ts || !vs_ || ts.length < 2 || vs_.length < 2 || ts[ts.length - 1] <= ts[0])
+				return [0, 0];
+			const dt = (ts[ts.length - 1] - ts[0]) / 1000, a = vs_[0], b = vs_[vs_.length - 1];
+			return [(b[0] - a[0]) / dt, (b[1] - a[1]) / dt];
+		};
+		let mode = 0, tex2 = null;
+		if (n >= 2 && /^Combiners_Mod_Mod(2x)?(_Depth)?$/.test(ps)) {
+			const t2 = textures[j.textureCombos?.[u.textureComboIndex + 1]];
+			if (t2?.fileNameExternal) {
+				tex2 = path.resolve(path.dirname(file), t2.fileNameExternal);
+				mode = (/Mod2x/.test(ps) ? 2 : 1) | 8 | (/_T1_T2$/.test(vs) ? 16 : 0);
+			}
+		}
+		if (/EdgeFade/.test(vs))
+			mode |= 4;
+		const s1 = scroll(0), s2 = tex2 ? scroll(1) : [0, 0];
+		if (!mode && !s1[0] && !s1[1])
+			return null;
+		const f = (v) => v.toFixed(6);
+		return { mode, s1, s2, tex2, key: mode + ':' + s1.map(f) + ':' + s2.map(f) + ':' + (tex2 ?? '') };
+	}
+
+	/**
+	 * The second UV set of an M2 (its vertices in the order of the OBJ's positions, as M2Exporter writes them), or
+	 * null when the model cannot be read.
+	 */
+	async m2_uv2(file) {
+		try {
+			const j = JSON.parse(await fsp.readFile(file.replace(/\.obj$/i, '.json'), 'utf8'));
+			const core = require('../../core');
+			if (!j.fileDataID || !core.view?.casc)
+				return null;
+			const M2Loader = require('../loaders/M2Loader');
+			const m = new M2Loader(await core.view.casc.getFile(j.fileDataID));
+			await m.load();
+			return m.uv2 ?? null;
+		} catch (e) {
+			return null;
+		}
 	}
 
 	/**
@@ -330,6 +418,8 @@ class JATWorldBuilder {
 			const pos_of = (i) => { let p = P.get(i); if (!p) P.set(i, p = place(obj.positions[i * 3], obj.positions[i * 3 + 1], obj.positions[i * 3 + 2])); return p; };
 			const nrm_of = (i) => { let n = N.get(i); if (!n) { n = turn([obj.normals[i * 3], obj.normals[i * 3 + 1], obj.normals[i * 3 + 2]]); const l = Math.hypot(...n) || 1; N.set(i, n = n.map(v => v / l)); } return n; };
 			const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+			let uv2 = null;		// the M2's second UV set once a material needs it (false: not readable)
+			const vidx = [];	// the OBJ position of each vertex
 			for (let [material, corners] of obj.groups) {
 				if (corners.length === 0)
 					continue;
@@ -342,7 +432,11 @@ class JATWorldBuilder {
 						continue;
 					corners = kept;
 				}
-				const mat = await this.material_for(mtl.get(material) ?? null, kind, blends.get(material) ?? null, this.unit_color.get(file + '|' + material) ?? null);
+				const fx = kind === 'm2' ? (this.unit_fx_of.get(file + '|' + material) ?? null) : null;
+				const mat = await this.material_for(mtl.get(material) ?? null, kind, blends.get(material) ?? null, this.unit_color.get(file + '|' + material) ?? null, fx);
+				// a WoW effect whose second texture lies on the model's second UV set: that set for the whole mesh
+				if ((this.materials[mat]?.fx?.mode & 16) && uv2 === null)
+					uv2 = (await this.m2_uv2(file)) ?? false;
 				const first = indexes.length;
 				for (const c of corners) {
 					const k = c[0] + '/' + c[1] + '/' + c[2];
@@ -354,6 +448,7 @@ class JATWorldBuilder {
 						const n = c[2] >= 0 ? nrm_of(c[2]) : [0, 0, 1];
 						const u = c[1] >= 0 ? obj.uvs[c[1] * 2] : 0, t = c[1] >= 0 ? obj.uvs[c[1] * 2 + 1] : 0;
 						verts.push(p[0], p[1], p[2], n[0], n[1], n[2], u, 1 - t);
+						vidx.push(c[0]);
 						if (vlight)
 							vlight.push(wl.rgba[c[0] * 4], wl.rgba[c[0] * 4 + 1], wl.rgba[c[0] * 4 + 2], wl.rgba[c[0] * 4 + 3]);
 						for (let a = 0; a < 3; a++) {
@@ -372,9 +467,17 @@ class JATWorldBuilder {
 			let radius = 0;
 			for (let i = 0; i < verts.length; i += 8)
 				radius = Math.max(radius, Math.hypot(verts[i] - center[0], verts[i + 1] - center[1], verts[i + 2] - center[2]));
+			// (the M2's UVs are stored as they are, like the first set: the OBJ's v is 1 - v, flipped back above)
+			let uv2_out = null;
+			if (uv2) {
+				uv2_out = new Float32Array(vidx.length * 2);
+				vidx.forEach((pi, k) => { uv2_out[k * 2] = uv2[pi * 2] ?? 0; uv2_out[k * 2 + 1] = uv2[pi * 2 + 1] ?? 0; });
+			} else if (uv2 === false) {
+				this.issue('second UV set not read: ' + path.relative(this.dir, file) + ' (its effect uses the first)');
+			}
 			index = this.meshes.length;
 			this.meshes.push({ verts: new Float32Array(verts), indexes: new Uint32Array(indexes), subs, center, radius, kind, file,
-				vlight: vlight ? Uint8Array.from(vlight) : null, int_amb: wl ? wl.int_amb : null });
+				vlight: vlight ? Uint8Array.from(vlight) : null, int_amb: wl ? wl.int_amb : null, uv2: uv2_out });
 		} catch (e) {
 			this.issue('model not converted: ' + path.relative(this.dir, file) + ' (' + e.message + ')');
 		}
@@ -476,6 +579,40 @@ class JATWorldBuilder {
 			o += 12;
 		}
 		await this.write('maps/' + this.name + '.twvl', buf);
+	}
+
+	/**
+	 * maps/<name>.twfx and maps/<name>.tuv2: WoW's effect cards (unit_fx) for NicJK's tworld renderer. .twfx is text,
+	 * "twfx 1", then one line per material with an effect: material index, mode (1 = t1 x t2, 2 = 2 x t1 x t2, + 4
+	 * edge fade, + 8 second texture, + 16 the second texture on the second UV set), the first texture's scroll u v
+	 * and the second's (UV per second), the second texture (or -). .tuv2: "TUV2", version 1, entry count, then per
+	 * mesh with a second UV set its index, vertex count and two floats per vertex. Only when the map has any.
+	 */
+	async write_effects() {
+		const lines = [];
+		this.materials.forEach((m, i) => {
+			if (m.fx && (m.fx.mode || m.fx.s1.some(v => v) || m.fx.s2.some(v => v)))
+				lines.push([i, m.fx.mode, ...m.fx.s1, ...m.fx.s2].map(v => Number.isInteger(v) ? v : v.toFixed(6)).join(' ') + ' ' + (m.fx.tex2 ?? '-'));
+		});
+		if (lines.length)
+			await this.write('maps/' + this.name + '.twfx', 'twfx 1\n' + lines.join('\n') + '\n');
+		const with_uv2 = this.meshes.map((m, i) => [m, i]).filter(([m]) => m.uv2 && m.uv2.length === m.verts.length / 4);
+		if (with_uv2.length) {
+			let size = 12;
+			for (const [m] of with_uv2)
+				size += 8 + m.uv2.length * 4;
+			const buf = Buffer.alloc(size);
+			buf.write('TUV2', 0, 'latin1');
+			buf.writeUInt32LE(1, 4); buf.writeUInt32LE(with_uv2.length, 8);
+			let o = 12;
+			for (const [m, i] of with_uv2) {
+				buf.writeUInt32LE(i, o); buf.writeUInt32LE(m.uv2.length / 2, o + 4); o += 8;
+				for (const v of m.uv2) { buf.writeFloatLE(v, o); o += 4; }
+			}
+			await this.write('maps/' + this.name + '.tuv2', buf);
+		}
+		if (lines.length)
+			this.log('JA tworld: ' + lines.length + ' materials with WoW effects (maps/' + this.name + '.twfx), ' + with_uv2.length + ' meshes with a second UV set');
 	}
 
 	/**
@@ -871,11 +1008,13 @@ class JATWorldBuilder {
 
 		await this.write_tworld();
 		await this.write_vertex_light();
+		await this.write_effects();
 		await this.write_shaders();
 		const col = await this.write_collision();
 		await this.write_entities(col);
 		await this.write_sky();
 		await this.write_twlight();
+		await this.write_weather();
 		await this.write('scripts/' + this.name + '.arena', '{\nmap "' + this.name + '"\nlongname "' + this.title.replace(/"/g, '') + '"\ntype "ffa duel team"\n}\n');
 
 		this.report = { map: this.name, title: this.title, centreYards: centre, unitsPerYard: S, playable: this.play_name, playBox: this.play_box, stats, meshes: this.meshes.length, instances: this.instances.length, materials: this.materials.length, collision: col.report, spawns: col.spawns.length, issues: this.issues };
@@ -891,8 +1030,8 @@ class JATWorldBuilder {
 	 * WOW_DIR_LIGHT_PHI), or the LightParams' own sun direction where it overrides it (Flags & 0x200: SunPolar,
 	 * SunAzimuth in degrees; WebWowViewerCpp DayNightLightHolder::calcLightParamResult / calcDirectColorDir).
 	 */
-	async wow_sun_dir(light_param_id) {
-		const t = VIEWER_TIME_OF_DAY / 2880;
+	async wow_sun_dir(light_param_id, time = VIEWER_TIME_OF_DAY) {
+		const t = time / 2880;
 		let phi = wow_interp_table(WOW_DIR_LIGHT_PHI, t), theta = wow_interp_table(WOW_DIR_LIGHT_THETA, t);
 		try {
 			if (light_param_id > 0) {
@@ -954,40 +1093,18 @@ class JATWorldBuilder {
 			};
 			const order = blends.map((b, i) => ({ ...b, i, r: i === 0 && fog._default_light ? Infinity : radius_of(b.light_param_id) }))
 				.sort((a, b) => (b.r - a.r) || (a.i - b.i));
-			const mixv = (a, b, t) => a.map((v, k) => v + (b[k] - v) * t);
-			let light = null, sky = null, river = null, ocean = null, top_param = 0, top_blend = -1;
-			for (const { light_param_id, blend } of order) {
-				if (light_param_id <= 0)
-					continue;
-				const r = fog._calc_fog_for_param(light_param_id, VIEWER_TIME_OF_DAY);
-				if (!r)
-					continue;
-				const lc0 = r.light_colors;
-				if (!light) {
-					light = { ambient: [...lc0.ambient], horizon: [...lc0.horizon_ambient], ground: [...lc0.ground_ambient], direct: [...lc0.direct] };
-					sky = r.sky_colors.map(c => [...c]);
-					river = [...r.liquid_colors.close_river_color];
-					ocean = [...r.liquid_colors.close_ocean_color];
-				} else {
-					light.ambient = mixv(light.ambient, lc0.ambient, blend);
-					light.horizon = mixv(light.horizon, lc0.horizon_ambient, blend);
-					light.ground = mixv(light.ground, lc0.ground_ambient, blend);
-					light.direct = mixv(light.direct, lc0.direct, blend);
-					sky = sky.map((c, k) => mixv(c, r.sky_colors[k], blend));
-					river = mixv(river, r.liquid_colors.close_river_color, blend);
-					ocean = mixv(ocean, r.liquid_colors.close_ocean_color, blend);
-				}
-				if (blend >= top_blend) {
-					top_blend = blend;
-					top_param = light_param_id;
-				}
-			}
-			if (!light)
+			this.light_order = order;
+			const at = this.mix_light(fog, order, VIEWER_TIME_OF_DAY);
+			if (!at)
 				return;
-			// (a horizon or ground ambient of 0 means the sky-facing ambient, as the client does)
-			const zero = (c) => Math.max(...c) < 0.004;
-			if (zero(light.horizon)) light.horizon = [...light.ambient];
-			if (zero(light.ground)) light.ground = [...light.ambient];
+			const { light, sky, river, ocean, top_param } = at;
+			// WoW's whole day (write_twlight's day lines): the same mix every half hour, with the sun of the day table
+			this.day = [];
+			for (let time = 0; time < 2880; time += 60) {
+				const d = this.mix_light(fog, order, time);
+				if (d)
+					this.day.push({ time, sun: await this.wow_sun_dir(d.top_param, time), ...d.light, sky: d.sky, river: d.river, ocean: d.ocean, fog_end: d.fog_end });
+			}
 			// the viewer's sky renderer (write_sky) draws these colours too
 			fog._sky_colors = sky;
 			this.fog = fog;
@@ -1008,6 +1125,51 @@ class JATWorldBuilder {
 		} catch (e) {
 			this.issue('light not read (' + e.message + '): plain daylight used');
 		}
+	}
+
+	/**
+	 * WoW's light mixed from the light zones around the map centre (read_light's order) at a time of day (0-2880
+	 * half-minutes): ambient, horizon, ground and direct colours, the six sky colours, the close river and ocean
+	 * colours, the fog end (yards) and the LightParams of the strongest zone. Null without any.
+	 */
+	mix_light(fog, order, time) {
+		const mixv = (a, b, t) => a.map((v, k) => v + (b[k] - v) * t);
+		let light = null, sky = null, river = null, ocean = null, fog_end = 0, top_param = 0, top_blend = -1;
+		for (const { light_param_id, blend } of order) {
+			if (light_param_id <= 0)
+				continue;
+			const r = fog._calc_fog_for_param(light_param_id, time);
+			if (!r)
+				continue;
+			const lc0 = r.light_colors;
+			if (!light) {
+				light = { ambient: [...lc0.ambient], horizon: [...lc0.horizon_ambient], ground: [...lc0.ground_ambient], direct: [...lc0.direct] };
+				sky = r.sky_colors.map(c => [...c]);
+				river = [...r.liquid_colors.close_river_color];
+				ocean = [...r.liquid_colors.close_ocean_color];
+				fog_end = r.fog_end;
+			} else {
+				light.ambient = mixv(light.ambient, lc0.ambient, blend);
+				light.horizon = mixv(light.horizon, lc0.horizon_ambient, blend);
+				light.ground = mixv(light.ground, lc0.ground_ambient, blend);
+				light.direct = mixv(light.direct, lc0.direct, blend);
+				sky = sky.map((c, k) => mixv(c, r.sky_colors[k], blend));
+				river = mixv(river, r.liquid_colors.close_river_color, blend);
+				ocean = mixv(ocean, r.liquid_colors.close_ocean_color, blend);
+				fog_end += (r.fog_end - fog_end) * blend;
+			}
+			if (blend >= top_blend) {
+				top_blend = blend;
+				top_param = light_param_id;
+			}
+		}
+		if (!light)
+			return null;
+		// (a horizon or ground ambient of 0 means the sky-facing ambient, as the client does)
+		const zero = (c) => Math.max(...c) < 0.004;
+		if (zero(light.horizon)) light.horizon = [...light.ambient];
+		if (zero(light.ground)) light.ground = [...light.ambient];
+		return { light, sky, river, ocean, fog_end, top_param };
 	}
 
 	/**
@@ -1630,8 +1792,79 @@ class JATWorldBuilder {
 			'horizon ' + f(L.horizon),
 			'ground ' + f(L.ground),
 			'fog 0 0 0 0 0',
+			// WoW's day, every half hour (time in half-minutes 0-2880): sun x y z, direct, ambient, horizon, ground,
+			// sky top, sky fog (the horizon), close river, close ocean (r g b each)
+			// the sky box at times of day (sky_<time>_<face>, write_sky), cross-faded by the renderer
+			...(this.sky_slices ?? []).sort((a, b) => a.time - b.time).map(sl => 'skyslice ' + sl.time + ' ' + sl.prefix),
+			...(this.day ?? []).map(d => 'day ' + d.time + ' ' + f([...d.sun.map(v => v / (Math.hypot(...d.sun) || 1)), ...d.direct, ...d.ambient, ...d.horizon, ...d.ground, ...d.sky[0], ...d.sky[5], ...d.river, ...d.ocean])),
 			''
 		].join('\n'));
+	}
+
+	/**
+	 * maps/<name>.twweather: WoW's weather kinds for NicJK's g_wowWeather (game G_WoWWeatherFrame, renderer "wow"
+	 * world effect). Which weather a zone has is the server's choice, not in the client's data, so the map's default
+	 * is none; for each kind (Weather.db2 Type 1 rain, 2 snow, 3 sand) the most used effect texture of that kind, or
+	 * the client's own (textures/weather/raindrop01, snowflake01, weathermistgrainy01: every row of this build leaves
+	 * its texture to the client), exported to the map's texture folder, and its colour: "<kind> <texture> <r> <g> <b>".
+	 */
+	async write_weather() {
+		const core = require('../../core');
+		if (!core.view?.casc)
+			return;
+		let rows;
+		try {
+			const WDCReader = require('../../db/WDCReader');
+			const db = new WDCReader('DBFilesClient/Weather.db2');
+			await db.parse();
+			rows = [...db.getAllRows().values()];
+		} catch (e) {
+			this.issue('Weather.db2 not read (' + e.message + '): no WoW weather textures');
+			return;
+		}
+		const BLPFile = require('../../casc/blp');
+		const lines = ['default none 0'];
+		for (const [type, kind, own] of [[1, 'rain', 186226], [2, 'snow', 186228], [3, 'sand', 396498]]) {
+			const count = new Map();
+			for (const r of rows)
+				if (r.Type === type)
+					count.set(r.EffectTextureFileDataID, (count.get(r.EffectTextureFileDataID) ?? 0) + 1);
+			const most = [...count.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+			if (most === undefined)
+				continue;
+			const row = rows.find(r => r.Type === type && r.EffectTextureFileDataID === most);
+			const fid = most > 0 ? most : own;
+			const rel = this.texture_dir + '/weather_' + kind;
+			try {
+				const blp = new BLPFile(await core.view.casc.getFile(fid));
+				const full = path.join(this.game, rel + '.png');
+				await fsp.mkdir(path.dirname(full), { recursive: true });
+				// WoW draws its weather from the texture's alpha, tinted by the weather's colour; the game's weather
+				// particles blend by colour: white times the alpha, as the brightness
+				// (uncompressed BGRA: the raw mip, whose alpha is byte 3 too - BLPFile.toBuffer gives zeros for it; else the
+				// decoded RGBA, a BufferWrapper)
+				const rgba = blp.encoding === 3 ? (blp.getRawMipmap(0).raw ?? blp.getRawMipmap(0)) : blp.toBuffer(0).raw;
+				blp._prepare(0);
+				const png = new PNGWriter(blp.scaledWidth, blp.scaledHeight);
+				const px = png.getPixelData();
+				// (scaled so the brightest texel is white: WoW's shader brightens these faint textures, the game's
+				// particles use the texture as it is)
+				let top = 1;
+				for (let k = 3; k < px.length && k < rgba.length; k += 4)
+					top = Math.max(top, rgba[k]);
+				for (let k = 0; k < px.length; k += 4)
+					px[k] = px[k + 1] = px[k + 2] = px[k + 3] = Math.min(255, Math.round((rgba[k + 3] ?? 0) * 255 / top));
+				await png.write(full);
+				this.files.push(rel + '.png');
+			} catch (e) {
+				this.issue('weather texture ' + fid + ' not exported (' + e.message + ')');
+				continue;
+			}
+			const c = Array.isArray(row?.EffectColor) ? row.EffectColor : [1, 1, 1];
+			const col = c.map(v => Math.min(Math.max(v > 1.001 ? v / 255 : v, 0), 1));
+			lines.push(kind + ' ' + rel + ' ' + col.map(v => v.toFixed(3)).join(' '));
+		}
+		await this.write('maps/' + this.name + '.twweather', lines.join('\n') + '\n');
 	}
 
 	/**
@@ -1669,26 +1902,34 @@ class JATWorldBuilder {
 					this.issue('skybox model ' + info.file_data_id + ' did not load: sky colours only');
 			}
 			const eye = this.sky_eye;
-			box.update(new Float32Array(eye), 0, VIEWER_TIME_OF_DAY);
 			const near = 0.5, far = 200000;
 			const proj = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, (far + near) / (near - far), -1, 0, 0, 2 * far * near / (near - far), 0]);
 			const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 			const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 			const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 			const norm = (a) => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
-			// viewer space is Y up
-			for (const [f, up] of [[[1, 0, 0], [0, 1, 0]], [[-1, 0, 0], [0, 1, 0]], [[0, 1, 0], [0, 0, -1]], [[0, -1, 0], [0, 0, 1]], [[0, 0, 1], [0, 1, 0]], [[0, 0, -1], [0, 1, 0]]]) {
-				const z = norm(sub([0, 0, 0], f)); // (eye - target)
-				const x = norm(cross(up, z)), y = cross(z, x);
-				const view = new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
-				ctx.set_viewport(N, N);
-				ctx.set_clear_color(colors[5][0], colors[5][1], colors[5][2], 1);
-				ctx.clear(true, true);
-				dome.render(view, proj);
-				box.render(view, proj);
-				const px = new Uint8Array(N * N * 4);
-				gl.readPixels(0, 0, N, N, gl.RGBA, gl.UNSIGNED_BYTE, px);
-				views.push({ f, r: x, u: y, px });
+			// the sky at each time: the viewer's time (the map's sky box, sky_<face>), then WoW's day in slices
+			// (sky_<time>_<face>, the renderer's day/night: .twlight "skyslice" lines)
+			for (const time of [...new Set([VIEWER_TIME_OF_DAY, ...SKY_SLICE_TIMES])]) {
+				const cols = time === VIEWER_TIME_OF_DAY ? colors : (this.mix_light(this.fog, this.light_order, time)?.sky ?? colors);
+				dome.set_sky_colors(cols);
+				box.update(new Float32Array(eye), 0, time);
+				const vw = [];
+				// viewer space is Y up
+				for (const [f, up] of [[[1, 0, 0], [0, 1, 0]], [[-1, 0, 0], [0, 1, 0]], [[0, 1, 0], [0, 0, -1]], [[0, -1, 0], [0, 0, 1]], [[0, 0, 1], [0, 1, 0]], [[0, 0, -1], [0, 1, 0]]]) {
+					const z = norm(sub([0, 0, 0], f)); // (eye - target)
+					const x = norm(cross(up, z)), y = cross(z, x);
+					const view = new Float32Array([x[0], y[0], z[0], 0, x[1], y[1], z[1], 0, x[2], y[2], z[2], 0, -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
+					ctx.set_viewport(N, N);
+					ctx.set_clear_color(cols[5][0], cols[5][1], cols[5][2], 1);
+					ctx.clear(true, true);
+					dome.render(view, proj);
+					box.render(view, proj);
+					const px = new Uint8Array(N * N * 4);
+					gl.readPixels(0, 0, N, N, gl.RGBA, gl.UNSIGNED_BYTE, px);
+					vw.push({ f, r: x, u: y, px });
+				}
+				views.push({ time, vw });
 			}
 		} finally {
 			box.dispose();
@@ -1698,10 +1939,14 @@ class JATWorldBuilder {
 		// the game's faces (tr_sky's st_to_vec): direction of texel (s, t), s = 2u - 1 left to right, t = 1 - 2v
 		// bottom to top, in game axes; the viewer's axes are (x, z, -y) of the game's
 		const face_dir = {
-			rt: (s, t) => [1, -s, t], bk: (s, t) => [-1, s, t], lf: (s, t) => [s, 1, t],
+			// (tr_sky MakeSkyVec: side 0 = +x is rt, side 1 = -x is lf, side 2 = +y is bk - sky_texorder 0 2 1 3 4 5)
+			rt: (s, t) => [1, -s, t], lf: (s, t) => [-1, s, t], bk: (s, t) => [s, 1, t],
 			ft: (s, t) => [-s, -1, t], up: (s, t) => [-t, -s, 1], dn: (s, t) => [t, -s, -1]
 		};
+		this.sky_slices = [];
+		for (const { time, vw: views_t } of views)
 		for (const face of ['rt', 'lf', 'bk', 'ft', 'up', 'dn']) {
+			const views = views_t;
 			const png = new PNGWriter(W, W);
 			const out = png.getPixelData();
 			for (let v = 0; v < W; v++)
@@ -1721,7 +1966,10 @@ class JATWorldBuilder {
 					const si = (row * N + col) * 4, di = (v * W + u) * 4;
 					out[di] = best.px[si]; out[di + 1] = best.px[si + 1]; out[di + 2] = best.px[si + 2]; out[di + 3] = 255;
 				}
-			const rel = this.texture_dir + '/sky_' + face + '.png';
+			const stem = time === VIEWER_TIME_OF_DAY ? 'sky_' : 'sky_' + String(time).padStart(4, '0') + '_';
+			const rel = this.texture_dir + '/' + stem + face + '.png';
+			if (face === 'rt' && SKY_SLICE_TIMES.includes(time))
+				this.sky_slices.push({ time, prefix: this.texture_dir + '/' + stem });
 			await fsp.mkdir(path.dirname(path.join(this.game, rel)), { recursive: true });
 			await png.write(path.join(this.game, rel));
 			this.files.push(rel);
