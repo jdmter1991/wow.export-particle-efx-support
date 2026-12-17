@@ -477,7 +477,8 @@ class JATWorldBuilder {
 			}
 			index = this.meshes.length;
 			this.meshes.push({ verts: new Float32Array(verts), indexes: new Uint32Array(indexes), subs, center, radius, kind, file,
-				vlight: vlight ? Uint8Array.from(vlight) : null, int_amb: wl ? wl.int_amb : null, uv2: uv2_out });
+				vlight: vlight ? Uint8Array.from(vlight) : null, int_amb: wl ? wl.int_amb : null, uv2: uv2_out,
+				vidx: kind === 'terrain' ? Uint32Array.from(vidx) : null });
 		} catch (e) {
 			this.issue('model not converted: ' + path.relative(this.dir, file) + ' (' + e.message + ')');
 		}
@@ -1009,6 +1010,14 @@ class JATWorldBuilder {
 		await this.write_tworld();
 		await this.write_vertex_light();
 		await this.write_effects();
+		// WoW's own terrain texturing for the renderer's r_tworldWoWTerrain (JATerrainWriter); the baked tiles stay
+		try {
+			this.terrain_report = await require('./JATerrainWriter').write_terrain(this);
+			for (const t of this.terrain_report?.issues ?? [])
+				this.issue('WoW terrain: ' + t);
+		} catch (e) {
+			this.issue('WoW terrain not written: ' + e.message);
+		}
 		await this.write_shaders();
 		const col = await this.write_collision();
 		await this.write_entities(col);
