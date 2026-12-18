@@ -362,8 +362,10 @@ class JAExporter {
 			const file_name = listfile.getByID(file_data_id);
 			const room = this.name_room();
 			let base = slug(file_name ? path.basename(file_name, '.blp') : 'tex_' + file_data_id, room);
-			while ([...this.texture_paths.values()].flat().includes(this.model_dir + '/' + base))
-				base = base.slice(0, room - 4) + '_' + this.texture_paths.size;
+			// (a name taken already gets a number; counted up, so a second clash cannot loop for ever)
+			const stem = base.slice(0, room - 4);
+			for (let n = this.texture_paths.size; [...this.texture_paths.values()].flat().includes(this.model_dir + '/' + base); n++)
+				base = stem + '_' + n;
 
 			game_path = this.model_dir + '/' + base;
 			const full = path.join(this.root, game_path + '.png');
@@ -412,8 +414,9 @@ class JAExporter {
 	async write_pixels(base, w, h, px) {
 		const room = this.name_room();
 		let name = slug(base, room);
-		while (this.files.includes(this.model_dir + '/' + name + '.png'))
-			name = name.slice(0, room - 4) + '_' + this.files.length % 1000;
+		const stem = name.slice(0, room - 4);
+		for (let n = this.files.length % 1000; this.files.includes(this.model_dir + '/' + name + '.png'); n++)
+			name = stem + '_' + n;
 
 		const game_path = this.model_dir + '/' + name;
 		const full = path.join(this.root, game_path + '.png');
@@ -1272,8 +1275,8 @@ class JAExporter {
 
 			const shader = await this.shader_for(skin, mI);
 			let base = slug((this.src.prefix || '') + GeosetMapper.getGeosetName(mI, sub.submeshID), 40);
-			while (used_names.has(base))
-				base = base.slice(0, 36) + '_' + mI;
+			for (let k = 0, stem = base.slice(0, 36); used_names.has(base); k++)
+				base = stem + '_' + mI + (k ? '_' + k : '');
 
 			used_names.add(base);
 			meshes.push({ name: base, shader, mesh, section: mI, helmetOff: helmet_off || undefined });
@@ -2619,8 +2622,8 @@ class JAExporter {
 				const eq_meshes = await this.gather_meshes(eq_skin);
 				for (const m of eq_meshes) {
 					let n = m.name;
-					while (meshes.some(x => x.name === n))
-						n = n.slice(0, 36) + '_' + meshes.length;
+					for (let k = meshes.length, stem = n.slice(0, 36); meshes.some(x => x.name === n); k++)
+						n = stem + '_' + k;
 
 					m.name = n;
 					if (/^head/i.test(eq.name))
