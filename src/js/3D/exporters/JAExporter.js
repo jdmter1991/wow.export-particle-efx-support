@@ -1566,8 +1566,10 @@ class JAExporter {
 		const to_game = (v) => mul_axes(this.axes, v[0], v[2], -v[1]);
 		const p0 = to_game(position).map(v => v * this.scale);
 		const up0 = to_game([0, 0, 1]);
-		const STEP = 10;
-		const count = Math.max(1, Math.round(clock.total_ms / STEP));
+		// (10 ms steps, at most 2000 samples: a model whose loop is a very long global sequence, an instance portal's,
+		// takes longer steps instead of sampling for ever)
+		const STEP = Math.max(10, Math.ceil(clock.total_ms / 2000));
+		const count = Math.max(1, Math.min(2000, Math.round(clock.total_ms / STEP)));
 		const local = new Float32Array(12);
 		const samples = [];
 		this.seq_wrap = clock.seq_ms;

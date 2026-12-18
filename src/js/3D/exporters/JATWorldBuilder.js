@@ -969,6 +969,7 @@ class JATWorldBuilder {
 		const model_place = (x, y, z) => [x * S, -z * S, y * S];
 		const model_turn = (n) => [n[0], -n[2], n[1]];
 		const seen = new Set();
+		this.pfx_candidates = [];
 		for (const csv_file of entries.filter(f => /^adt_\d+_\d+_ModelPlacementInformation\.csv$/i.test(f)).sort()) {
 			for (const row of await read_csv(path.join(this.dir, csv_file))) {
 				const type = (row.Type ?? '').toLowerCase();
@@ -998,8 +999,10 @@ class JATWorldBuilder {
 					this.place_tris(wmo_col, rot, s, origin);
 				if (type === 'wmo')
 					this.place_wmo_liquids(await this.wmo_liquids(file, model_place), rot, s, origin);
-				if (type === 'm2')
+				if (type === 'm2') {
 					await this.place_collision(file, rot, s, origin, model_place);
+					this.pfx_candidates.push({ file, rot, s, origin });
+				}
 				stats[type]++;
 
 				// a WMO's doodads, in the WMO placement's space
@@ -1023,6 +1026,7 @@ class JATWorldBuilder {
 						const drot = mul3(mul3(rot, rd), RX_NEG90), dorigin = [origin[0] + local[0], origin[1] + local[1], origin[2] + local[2]];
 						this.place(dmesh, drot, s * ds, dorigin);
 						await this.place_collision(dfile, drot, s * ds, dorigin, model_place);
+						this.pfx_candidates.push({ file: dfile, rot: drot, s: s * ds, origin: dorigin });
 						stats.doodadsInWmo++;
 					}
 				}
@@ -1053,6 +1057,7 @@ class JATWorldBuilder {
 		try { await this.write_sky_model(); } catch (e) { this.issue('live sky model not written (' + e.message + ')'); }
 		await this.write_twlight();
 		await this.write_weather();
+		try { await this.write_particles(); } catch (e) { this.issue('map particle effects not written: ' + e.message); }
 		await this.write('scripts/' + this.name + '.arena', '{\nmap "' + this.name + '"\nlongname "' + this.title.replace(/"/g, '') + '"\ntype "ffa duel team"\n}\n');
 
 		this.report = { map: this.name, title: this.title, centreYards: centre, unitsPerYard: S, playable: this.play_name, playBox: this.play_box, stats, meshes: this.meshes.length, instances: this.instances.length, materials: this.materials.length, collision: col.report, spawns: col.spawns.length, issues: this.issues };
@@ -2594,6 +2599,77 @@ class JATWorldBuilder {
 		return true;
 	}
 
+	/**
+	 * The map's particle effects (WoW's M2 particle and ribbon emitters on the placed models: torches, braziers, the
+	 * smoke around Sargeras' sword). Every model with emitters is exported once by the model exporter (JAExporter, a
+	 * static model at the map's scale), which writes both effect versions: the stock .efx and the exact WoW emitter
+	 * data (.m2fx) that NicJK's runtime plays (cgame cg_m2fx.c). maps/<name>.twpfx lists where they are:
+	 *   twpfx 1
+	 *   pfx <m2fx path> <efx path|-> <origin x y z> <forward x y z> <left x y z> <up x y z> <scale>
+	 * (game units; the axes are the model's in the world, as the .tworld instance places its mesh).
+	 */
+	async write_particles() {
+		const core = require('../../core');
+		if (!core.view?.casc || !this.pfx_candidates?.length)
+			return;
+		const M2Loader = require('../loaders/M2Loader');
+		const JAExporter = require('./JAExporter');
+		const listfile = require('../../casc/listfile');
+		const by_file = new Map();
+		for (const c of this.pfx_candidates) {
+			const k = c.file.toLowerCase();
+			if (!by_file.has(k))
+				by_file.set(k, []);
+			by_file.get(k).push(c);
+		}
+		const f = (v) => (Math.round(v * 1000) / 1000).toString();
+		const lines = ['twpfx 1'];
+		let models = 0, placed = 0;
+		for (const list of by_file.values()) {
+			let j;
+			try {
+				j = JSON.parse(await fsp.readFile(list[0].file.replace(/\.obj$/i, '.json'), 'utf8'));
+			} catch (e) {
+				continue;
+			}
+			if (!j.fileDataID)
+				continue;
+			let m2;
+			try {
+				m2 = new M2Loader(await core.view.casc.getFile(j.fileDataID));
+				await m2.load();
+			} catch (e) {
+				continue;
+			}
+			if (!m2.effects || (m2.effects.particles.length === 0 && m2.effects.ribbons.length === 0))
+				continue;
+			const fileName = listfile.getByID(j.fileDataID) ?? (j.fileDataID + '.m2');
+			let res;
+			try {
+				const ex = new JAExporter(m2, { fileDataID: j.fileDataID });
+				res = await ex.export(this.game, { fileName, name: path.basename(fileName, '.m2'), kind: 'static', scale: UNITS_PER_YARD });
+				for (const t of ex.issues)
+					this.issue('particles of ' + path.basename(fileName) + ': ' + t);
+			} catch (e) {
+				this.issue('particles of ' + path.basename(fileName) + ' not exported: ' + e.message);
+				continue;
+			}
+			const m2fx = res?.nativeEffects?.file;
+			if (!m2fx)
+				continue;
+			const efx = (res.files ?? []).find(x => /\.efx$/i.test(x)) ?? '-';
+			models++;
+			for (const c of list) {
+				const r = c.rot;
+				lines.push(['pfx', m2fx, efx, ...c.origin.map(f), f(r[0]), f(r[3]), f(r[6]), f(r[1]), f(r[4]), f(r[7]), f(r[2]), f(r[5]), f(r[8]), f(c.s)].join(' '));
+				placed++;
+			}
+		}
+		this.pfx_report = { models, placed };
+		if (models)
+			await this.write('maps/' + this.name + '.twpfx', lines.join('\n') + '\n');
+	}
+
 	/** The collision BSP (NicJK's writer, a copy in the tools folder): maps/<name>.bsp in the game folder. */
 	async compile() {
 		if (!this.tools)
