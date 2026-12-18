@@ -304,7 +304,9 @@ const convert_effects = async (m2, ctx) => {
 		layer_gains[p.index] = layer_gain;
 
 		// which cells does a particle show
-		const cell_values = (p.headCellTrack?.values ?? [0]).map(v => Math.max(0, Math.min(cells - 1, Math.round(v))));
+		// (a part track with no keys reads as an empty list: the first cell then)
+		const cell_track = (p.headCellTrack?.values ?? []).filter(v => Number.isFinite(v));
+		const cell_values = (cell_track.length ? cell_track : [0]).map(v => Math.max(0, Math.min(cells - 1, Math.round(v))));
 		const random_cell = (p.flags & 0x10000) !== 0;
 		const shader_names = [];
 		const shader_base = 'gfx/effects/wow/' + ctx.name + '_p' + p.index;
@@ -321,6 +323,8 @@ const convert_effects = async (m2, ctx) => {
 			const first = cell_values[0], last = cell_values[cell_values.length - 1];
 			const lo = Math.min(first, last), hi = Math.max(first, last);
 			let frames = maps.slice(lo, hi + 1);
+			if (frames.length === 0)
+				frames = [maps[0]];
 			if (frames.length > 8) {
 				notes.push('flipbook of ' + frames.length + ' frames reduced to 8 (limit of an animated shader)');
 				frames = Array.from({ length: 8 }, (_, i) => frames[Math.floor(i * frames.length / 8)]);
