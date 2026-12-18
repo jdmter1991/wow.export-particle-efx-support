@@ -72,6 +72,18 @@ class FogDataProvider {
 				db2.preload.LightSkybox()
 			]);
 
+			// a terrain swap (Silithus: The Wound, map 1817, on Kalimdor) has few lights of its own: its parent map's
+			// lights and zone lights count too, its own first
+			this._map_ids = [this._map_id];
+			try {
+				const map_row = (await db2.preload.Map()).rows.get(this._map_id);
+				const parent = map_row?.ParentMapID ?? -1;
+				if (parent >= 0 && parent !== this._map_id)
+					this._map_ids.push(parent);
+			} catch (e) {
+				console.warn('[FogDataProvider] no Map.db2 parent:', e);
+			}
+
 			this._index_lights(light_table);
 			this._index_zone_lights(zone_light_table, zone_light_point_table);
 			this._light_data_table = light_data_table;
@@ -129,12 +141,14 @@ class FogDataProvider {
 			const is_default = (x === 0 && y === 0 && z === 0);
 			const entry = { id, continent_id, x, y, z, falloff_start, falloff_end, light_params, is_default };
 
+			// (the default: the map's own, else its parent's, else the global one)
+			const rank = continent_id === this._map_id ? 3 : this._map_ids.includes(continent_id) ? 2 : continent_id === 0 ? 1 : 0;
 			if (is_default) {
-				if (continent_id === this._map_id)
+				if (rank > 0 && rank > (this._default_rank ?? 0)) {
 					this._default_light = entry;
-				else if (continent_id === 0 && !this._default_light)
-					this._default_light = entry;
-			} else if (continent_id === this._map_id) {
+					this._default_rank = rank;
+				}
+			} else if (rank >= 2) {
 				this._lights.push(entry);
 			}
 		}
@@ -143,7 +157,7 @@ class FogDataProvider {
 	_index_zone_lights(zone_light_table, zone_light_point_table) {
 		const rows = zone_light_table.rows;
 		for (const [id, row] of rows) {
-			if (row.MapID !== this._map_id)
+			if (!this._map_ids.includes(row.MapID))
 				continue;
 
 			const points = [];
