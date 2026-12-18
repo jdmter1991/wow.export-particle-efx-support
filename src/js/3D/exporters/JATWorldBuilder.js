@@ -2647,7 +2647,7 @@ class JATWorldBuilder {
 			let res;
 			try {
 				const ex = new JAExporter(m2, { fileDataID: j.fileDataID });
-				res = await ex.export(this.game, { fileName, name: path.basename(fileName, '.m2'), kind: 'static', scale: UNITS_PER_YARD });
+				res = await ex.export(this.game, { fileName, name: path.basename(fileName, '.m2'), kind: 'static', scale: UNITS_PER_YARD, effectsOnly: true });
 				for (const t of ex.issues)
 					this.issue('particles of ' + path.basename(fileName) + ': ' + t);
 			} catch (e) {

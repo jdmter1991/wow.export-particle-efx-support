@@ -2663,7 +2663,10 @@ class JAExporter {
 				this.issue('the model has bone animation; a static model keeps the rest pose only');
 
 			const model_path = this.model_dir + '.md3';
-			await this.write_file(model_path, JA.write_md3({ name: model_path, surfaces, tags: [] }));
+			// (opts.effectsOnly: a map's model whose mesh the world file already holds - only its effects are wanted, and
+			// a model too big for an MD3, Sargeras' sword smoke, is not refused)
+			if (!opts.effectsOnly)
+				await this.write_file(model_path, JA.write_md3({ name: model_path, surfaces, tags: [] }));
 			result.model = model_path;
 			result.surfaces = surfaces.length;
 		} else if (this.kind === 'weapon') {
