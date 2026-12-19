@@ -1060,7 +1060,9 @@ class JATWorldBuilder {
 		try { await this.write_particles(); } catch (e) { this.issue('map particle effects not written: ' + e.message); }
 		await this.write('scripts/' + this.name + '.arena', '{\nmap "' + this.name + '"\nlongname "' + this.title.replace(/"/g, '') + '"\ntype "ffa duel team"\n}\n');
 
-		this.report = { map: this.name, title: this.title, centreYards: centre, unitsPerYard: S, playable: this.play_name, playBox: this.play_box, stats, meshes: this.meshes.length, instances: this.instances.length, materials: this.materials.length, collision: col.report, spawns: col.spawns.length, issues: this.issues };
+		this.report = { map: this.name, title: this.title, centreYards: centre, unitsPerYard: S, playable: this.play_name, playBox: this.play_box, stats, meshes: this.meshes.length, instances: this.instances.length, materials: this.materials.length, collision: col.report, spawns: col.spawns.length, issues: this.issues,
+			// every file the map needs in the game folder (its pk3's list), as game paths
+			files: [...new Set(this.files.map(f => String(f).replace(/\\/g, '/')))].sort() };
 		await fsp.writeFile(path.join(this.dir, this.name + '_tworld_report.json'), JSON.stringify(this.report, null, '\t'));
 		// (a copy beside the map: the staging folder is removed once the map is built)
 		await fsp.mkdir(path.join(this.game, 'maps'), { recursive: true });
@@ -2654,6 +2656,9 @@ class JATWorldBuilder {
 				this.issue('particles of ' + path.basename(fileName) + ' not exported: ' + e.message);
 				continue;
 			}
+			// what the model export wrote (effects, .m2fx, effect shaders, textures, models) ships with the map
+			for (const x of res?.files ?? [])
+				this.files.push(String(x).replace(/\\/g, '/'));
 			const m2fx = res?.nativeEffects?.file;
 			if (!m2fx)
 				continue;
