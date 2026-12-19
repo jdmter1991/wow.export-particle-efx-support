@@ -106,11 +106,15 @@ const WOW_WEATHER_STATES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 22, 41, 42, 86];
 const WOW_THUNDER_LIGHTNING = 12;
 // The weather WoW's servers give each zone (the zone weather tables of the emulators, AzerothCore game_weather, and
 // warcraft.wiki.gg's Weather effects list): Elwynn and Stormwind, Durotar and Orgrimmar, Arathi Basin rain; Alterac
-// Valley snow; the other battlegrounds, Eversong and Silvermoon, and Argus none
+// Valley snow; the other battlegrounds, Eversong and Silvermoon, and Argus none. Northrend (not in the emulators'
+// tables; warcraft.wiki.gg Weather effects, 2026-03): Dragonblight rain and snow, the Storm Peaks snow; the Ulduar
+// raid's only rain is scripted (Freya), and Icecrown, Crystalsong, both Dalarans and Suramar have no zone weather
+// listed (Eversong's pollen and Suramar's arcane sparkles are not weather states)
 const WOW_ZONE_CLIMATE = [
 	['stormwind', ['rain']], ['elwynn', ['rain']], ['orgrimmar', ['rain']], ['durotar', ['rain']],
 	['arathibasin', ['rain']], ['alteracvalley', ['snow']], ['tanaris', ['sand']], ['silithus', ['sand']],
-	['uldum', ['sand']], ['badlands', ['sand']], ['dunmorogh', ['snow']], ['winterspring', ['snow']]
+	['uldum', ['sand']], ['badlands', ['sand']], ['dunmorogh', ['snow']], ['winterspring', ['snow']],
+	['dragonblight', ['rain', 'snow']], ['stormpeaks', ['snow']]
 ];
 // an AudioBuffer as a 16-bit PCM .wav (mono or stereo)
 const wav16 = (buf) => {
